@@ -12,15 +12,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 
-import androidx.camera.core.CameraSelector
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.darkColorScheme
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import androidx.camera.view.CameraController
-import androidx.camera.view.LifecycleCameraController
 import androidx.camera.view.PreviewView
 
 import androidx.compose.foundation.background
@@ -183,13 +180,19 @@ fun CameraScreen(activity: ComponentActivity) {
     }
     val captureIntervalMs = captureIntervalMinutes * 60_000L
 
-    // CameraX 설정
-    val cameraController = remember(activity) {
-        LifecycleCameraController(activity).apply {
-            cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-            setEnabledUseCases(CameraController.IMAGE_CAPTURE)
-        }
+    val shotResults = remember(activity) { ShotResults() }
+    var exposureDialog by remember { mutableStateOf(false) }
+    var settings by remember {
+        mutableStateOf(LedSettings(
+            iso = capturePreferences.getInt("led_iso",100),
+            testSpeed = capturePreferences.getInt("led_speed",0),
+            useManual = capturePreferences.getBoolean("led_manual",true),
+            pair = capturePreferences.getBoolean("led_pair",false)
+        ))
     }
+    // CameraX 설정
+    val cameraController = remember(activity) { MonitorCamera(activity,shotResults) }
+    var cameraReady by remember { mutableStateOf(false) }
 
     // Save one region independently from Telegram and the V2 interval.
     var ledBox by remember {
@@ -200,20 +203,21 @@ fun CameraScreen(activity: ComponentActivity) {
     var captureJob by remember { mutableStateOf<Job?>(null) }
     var ledNote by remember { mutableStateOf("") }
     val ledCamera = remember(cameraController) {
-        LedCamera(activity.applicationContext, cameraController) {
+        LedCamera(activity.applicationContext, cameraController, shotResults) {
             activity.window.decorView.display?.rotation ?: 0
         }
     }
     // Keep the original V2 pinch gesture in normal mode. With ROI the same 1x framing
     // must survive a camera restart. No zoom gestures while selecting the area.
     SideEffect {
-        cameraController.isPinchToZoomEnabled = ledBox == null && snapshot == null && !isSaving
+        cameraController.gesturesEnabled = ledBox == null && snapshot == null && !isSaving
     }
 
     // 카메라 생명주기 연결
     DisposableEffect(cameraController) {
         try {
-            cameraController.bindToLifecycle(activity)
+            cameraController.bind(onReady = { cameraReady = true },
+                onFailure = { status="카메라 오류 · $it" })
         } catch (e: Exception) {
             status = "카메라 오류: ${e.message}"
         }
@@ -274,28 +278,37 @@ fun CameraScreen(activity: ComponentActivity) {
         }
     }
 
-    // V2 transmission, retry and failure-notice helpers receive only the selected full JPEG.
-    fun send(photo: File, displayTime: String, reason: CaptureReason, wasRunning: Boolean) {
+    // The optional detail gets the same V2 retry & failure handling as the full photo.
+    fun send(full: File, detail: File?, displayTime: String, reason: CaptureReason, wasRunning: Boolean) {
         val telegram = activity.getSharedPreferences("telegram_settings", Context.MODE_PRIVATE)
         if (telegram.getString("chat_id", null).isNullOrBlank()) {
             status = "기기에만 저장됨 · 텔레그램 설정을 완료하세요"
             return
         }
         sendScope.launch {
-            try {
-                TelegramPhotoSender.sendLatestPhoto(activity, photo, onStatus = { status = it })
-                status = "텔레그램 전송 성공: ${photo.name}"
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
+            val photos = listOfNotNull(full,detail)
+            var failures=0
+            var recordFailed=false
+            for (photo in photos) {
                 try {
-                    pendingNoticeCount = FailureNoticeManager.recordFailure(
-                        activity.applicationContext, photo, displayTime, reason.name, wasRunning
-                    )
-                    status = "사진 전송 최종 실패 · 오류 알림 보관"
+                    TelegramPhotoSender.sendLatestPhoto(activity, photo, onStatus = { status = it })
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {
-                    status = "사진 전송 실패 · 오류 기록 저장 실패"
+                    failures++
+                    try {
+                        pendingNoticeCount = FailureNoticeManager.recordFailure(
+                            activity.applicationContext, photo, displayTime, reason.name, wasRunning
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) { recordFailed=true }
                 }
+            }
+            status = when {
+                recordFailed -> "일부 전송 및 실패 기록 저장 실패"
+                failures>0 -> "사진 ${failures}장 전송 실패 · 오류 알림 보관"
+                else -> "텔레그램 ${photos.size}장 전송 완료"
             }
         }
     }
@@ -319,7 +332,7 @@ fun CameraScreen(activity: ComponentActivity) {
                             status = "표시창을 지정하세요"
                         }
                         CaptureReason.COMPARE -> {
-                            val result = ledCamera.capture(requireNotNull(savedBox), null, true)
+                            val result = ledCamera.capture(requireNotNull(savedBox), null, settings, true) { status = it }
                             comparison = result
                             status = result.summary
                         }
@@ -328,12 +341,12 @@ fun CameraScreen(activity: ComponentActivity) {
                             val time = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(now)
                             val display = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.KOREA).format(now)
                             val photo = File(activity.filesDir, "photos/IMG_$time.jpg")
-                            val result = ledCamera.capture(savedBox, photo)
+                            val result = ledCamera.capture(savedBox, photo, settings) { status = it }
                             currentCoroutineContext().ensureActive()
                             lastCapture = display
                             ledNote = if (savedBox == null) "" else result.summary
                             status = "저장 완료, 텔레그램 전송 중..."
-                            send(photo, display, reason, wasRunning)
+                            send(photo, result.detail, display, reason, wasRunning)
                         }
                     }
                 } catch (e: CancellationException) {
@@ -438,13 +451,28 @@ fun CameraScreen(activity: ComponentActivity) {
 
 
     MaterialTheme(colorScheme = darkColorScheme(primary = Mint, onPrimary = Ink, background = Ink)) {
+        if (exposureDialog) {
+            val limits=remember(cameraController,cameraReady) { ledCamera.limits() }
+            ExposureDialog(
+                settings, limits, capturePreferences.getString("last_trace",null),
+                dismiss = { exposureDialog=false }
+            ) { updated ->
+                capturePreferences.edit()
+                    .putInt("led_iso",updated.iso)
+                    .putInt("led_speed",updated.testSpeed)
+                    .putBoolean("led_manual",updated.useManual)
+                    .putBoolean("led_pair",updated.pair).apply()
+                settings=updated
+                exposureDialog=false
+            }
+        }
         snapshot?.let { snap ->
             SelectDisplay(snap, ledBox, dismiss = { snapshot = null; status = "설정 취소" }) { box ->
                 if (box != null && box.displayRotation != activity.window.decorView.display?.rotation) {
                     status = "방향이 바뀌었습니다. 다시 지정하세요."
                 } else {
                     ledBox = box
-                    capturePreferences.edit().putString("led_box_v2", box?.serialize()).apply()
+                    capturePreferences.edit().putString("led_box_v2", box?.serialize()).remove("cached_key").remove("cached_ns").apply()
                     ledNote = ""
                     status = if (box == null) "표시창 해제 · 기본 촬영" else "표시창 저장 완료 · 비교 촬영으로 확인하세요"
                 }
@@ -457,9 +485,9 @@ fun CameraScreen(activity: ComponentActivity) {
     val preview: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Experiment Monitor", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Text("EM 3.1", color = Color.White, style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.width(10.dp))
-                Text(if (ledBox == null) "기본" else "LED 자동", color = if (ledBox == null) Color.LightGray else Mint,
+                Text(if (ledBox == null) "기본" else if (settings.useManual) "LED 자동 · ISO ${settings.iso}" else "LED · EV", color = if (ledBox == null) Color.LightGray else Mint,
                     style = MaterialTheme.typography.labelMedium)
             }
             Spacer(Modifier.height(6.dp))
@@ -468,7 +496,7 @@ fun CameraScreen(activity: ComponentActivity) {
                     PreviewView(context).apply {
                         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                         scaleType = PreviewView.ScaleType.FIT_CENTER
-                        controller = cameraController
+                        cameraController.show(this)
                     }
                 }, modifier = Modifier.fillMaxWidth().weight(1f)
             )
@@ -560,14 +588,14 @@ fun CameraScreen(activity: ComponentActivity) {
             ) {
                 Button(
                     onClick = { capturePhoto(CaptureReason.MANUAL) },
-                    enabled = !isSaving && !autoRunning,
+                    enabled = cameraReady && !isSaving && !autoRunning,
                     modifier = Modifier.weight(1f)
                 ) {
                     Text("수동 촬영")
                 }
 
                 Button(
-                    enabled = autoRunning || !isSaving,
+                    enabled = autoRunning || (cameraReady && !isSaving),
                     onClick = {
                         if (autoRunning) {
                             autoRunning = false
@@ -589,23 +617,30 @@ fun CameraScreen(activity: ComponentActivity) {
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
-                    enabled = !isSaving && !autoRunning,
+                    enabled = cameraReady && !isSaving && !autoRunning,
                     onClick = { capturePhoto(CaptureReason.SETUP) },
                     modifier = Modifier.weight(1f), contentPadding = PaddingValues(3.dp)
                 ) { Text(if (ledBox == null) "표시창 지정" else "표시창 변경", color = Mint) }
                 OutlinedButton(
-                    enabled = ledBox != null && !isSaving && !autoRunning,
+                    enabled = cameraReady && ledBox != null && !isSaving && !autoRunning,
                     onClick = { capturePhoto(CaptureReason.COMPARE) },
                     modifier = Modifier.weight(1f), contentPadding = PaddingValues(3.dp)
                 ) { Text("비교 촬영", color = if (ledBox == null || isSaving || autoRunning) Color.Gray else Mint) }
             }
-            OutlinedButton(
-                enabled = !isSaving && !autoRunning,
-                onClick = {
-                    activity.startActivity(Intent(activity, TelegramSettingsActivity::class.java))
-                },
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
-            ) { Text("텔레그램 설정", color = Color.LightGray, style = MaterialTheme.typography.bodySmall) }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    enabled = !isSaving && !autoRunning,
+                    onClick = { exposureDialog=true },
+                    modifier = Modifier.weight(1f), contentPadding = PaddingValues(3.dp)
+                ) { Text("노출 설정", color = Color.LightGray) }
+                OutlinedButton(
+                    enabled = !isSaving && !autoRunning,
+                    onClick = {
+                        activity.startActivity(Intent(activity, TelegramSettingsActivity::class.java))
+                    },
+                    modifier = Modifier.weight(1f), contentPadding = PaddingValues(3.dp)
+                ) { Text("텔레그램 설정", color = Color.LightGray) }
+            }
         }
     }
 

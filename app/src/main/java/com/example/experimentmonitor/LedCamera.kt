@@ -4,10 +4,14 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.BitmapRegionDecoder
+import android.graphics.RectF
+import android.graphics.Rect
+import android.os.SystemClock
+import kotlinx.coroutines.NonCancellable
 import androidx.camera.core.CameraControl
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
-import androidx.camera.view.LifecycleCameraController
 import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.CancellationException
@@ -28,22 +32,41 @@ import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
 
 internal data class Snapshot(val bitmap: Bitmap, val rotation: Int)
-internal data class LedSample(val label: String, val crop: Bitmap, val metrics: LedMetrics)
-internal data class LedResult(
-    val summary: String,
-    val samples: List<LedSample> = emptyList(),
-    val selected: Int = 0
-)
+internal data class LedSample(
+    val label:String, val crop:Bitmap, val metrics:LedMetrics,
+    val reading:Reading, val requested:Shutter? = null
+) {
+    val verify get() = when {
+        requested == null -> ""
+        reading.matches(requested) == false -> " · 요청과 다름"
+        reading.matches(requested) == null -> " · 적용 미확인"
+        else -> " · 적용 확인"
+    }
+    val stats get() = String.format(Locale.KOREA,
+        "획 포화 %.1f%% · 빈 공간 %d · 점 후보 %s · 점수 %.1f", metrics.shape.clippedRatio*100,
+        metrics.shape.holes, if(metrics.shape.dot) "있음" else "없음",metrics.score)
+}
 
+internal data class LedResult(
+    val summary: String, val samples: List<LedSample> = emptyList(), val selected: Int = 0,
+    val detail: File? = null, val diagnostic: String = ""
+)
 internal class LedCamera(
     private val context: Context,
-    private val controller: LifecycleCameraController,
+    private val controller: MonitorCamera,
+    results: ShotResults,
     private val rotation: () -> Int
 ) {
+    private val sensor = CameraSensor(context, controller, results)
+    private val prefs = context.getSharedPreferences("capture_settings", Context.MODE_PRIVATE)
+    private val manual = ExposureSequence()
+    fun limits() = sensor.limits()
+
     private val executor = ContextCompat.getMainExecutor(context)
 
     private val exposure = ExposureSequence()
     private suspend fun resetIfNeeded() {
+        manual.recover { sensor.restore() }
         exposure.recover { index ->
             val control = controller.cameraControl ?: throw IOException("카메라 준비 중")
             setExposure(control, index)
@@ -51,7 +74,7 @@ internal class LedCamera(
     }
 
     private suspend fun prepareRegion() {
-        val zoom = controller.zoomState.value?.zoomRatio ?: 1f
+        val zoom = controller.zoomRatio
         if (kotlin.math.abs(zoom - 1f) < 0.001f) return
         val ready = withTimeoutOrNull(2000L) {
             val future = controller.setZoomRatio(1f)
@@ -130,110 +153,238 @@ internal class LedCamera(
         } finally { file.delete() }
     }
 
-    private suspend fun inspect(file: File, box: LedBox, label: String): LedSample? {
+    // Decode only the ROI, at original sensor resolution for small digits. Map EXIF first.
+    @Suppress("DEPRECATION")
+    private fun crop(file: File, box: LedBox, rotation: Int): Bitmap? {
+        val exif = ExifInterface(file)
+        if (exif.isFlipped) return null // rear camera only
+        val decoder = BitmapRegionDecoder.newInstance(file.path, false) ?: return null
+        try {
+            val w=decoder.width; val h=decoder.height
+            val m=Matrix().apply { setRotate(exif.rotationDegrees.toFloat()) }
+            val full=RectF(0f,0f,w.toFloat(),h.toFloat())
+            m.mapRect(full)
+            if (!box.matches(full.width().roundToInt(),full.height().roundToInt(),rotation)) return null
+            m.postTranslate(-full.left,-full.top)
+            val inverse = Matrix()
+            if(!m.invert(inverse))return null
+            val region=RectF(box.left*full.width(),box.top*full.height(),
+                box.right*full.width(),box.bottom*full.height())
+            inverse.mapRect(region)
+            val rect = Rect()
+            region.roundOut(rect)
+            if(!rect.intersect(0,0,w,h) || minOf(rect.width(),rect.height())<12)return null
+            val opt=BitmapFactory.Options().apply {
+                inSampleSize=1
+                while(maxOf(rect.width(),rect.height()) > 1440*inSampleSize)inSampleSize*=2
+            }
+            val raw=decoder.decodeRegion(rect,opt) ?: return null
+            val scale=minOf(1f,720f/maxOf(raw.width,raw.height))
+            val transform=Matrix().apply {
+                postRotate(exif.rotationDegrees.toFloat())
+                postScale(scale,scale)
+            }
+            val thumb=Bitmap.createBitmap(raw,0,0,raw.width,raw.height,transform,true)
+            if(thumb!==raw)raw.recycle()
+            return thumb
+        } finally { decoder.recycle() }
+    }
+
+    private suspend fun inspect(file:File, box:LedBox, label:String, reading:Reading,
+        request:Shutter?=null): LedSample? {
         val r = rotation()
         return withContext(Dispatchers.Default) {
-            val image = upright(file)
-            try {
-                val w = image.width
-                val h = image.height
-                if (!box.matches(w, h, r)) return@withContext null
-                val x = (box.left * w).roundToInt()
-                val y = (box.top * h).roundToInt()
-                val cw = (box.right * w).roundToInt() - x
-                val ch = (box.bottom * h).roundToInt() - y
-                if (cw < 24 || ch < 12) return@withContext null
-                val local = Bitmap.createBitmap(image, x, y, cw, ch)
-                val scale = minOf(1f, 720f / maxOf(cw, ch))
-                val thumb = Bitmap.createScaledBitmap(local, (cw * scale).roundToInt().coerceAtLeast(2),
-                    (ch * scale).roundToInt().coerceAtLeast(2), true)
-                if (local !== thumb && local !== image) local.recycle()
-                val pixels = IntArray(thumb.width * thumb.height)
-                thumb.getPixels(pixels, 0, thumb.width, 0, 0, thumb.width, thumb.height)
-                LedSample(label, thumb, LedPolicy.measure(pixels, thumb.width))
-            } finally {
-                // A full-size selection can alias the source. Preserve it only in that case.
-                if (maxOf(image.width, image.height) > 720) image.recycle()
-            }
+            val bitmap = crop(file,box,r) ?: return@withContext null
+            if (bitmap.width<24 || bitmap.height<12) return@withContext null
+            val px=IntArray(bitmap.width*bitmap.height)
+            bitmap.getPixels(px,0,bitmap.width,0,0,bitmap.width,bitmap.height)
+            LedSample(label, bitmap, LedPolicy.measure(px,bitmap.width),reading,request)
         }
     }
 
-    // Only normal captures are committed to filesDir. Setup and comparison never call Telegram.
-    suspend fun capture(box: LedBox?, output: File?, compare: Boolean = false): LedResult {
+    // The saved detail is intentionally separate from filesDir/photos (recent full photo).
+    private fun writeDetail(photo: File, sample: LedSample): File {
+        val dir=File(context.filesDir,"led_details")
+        check(dir.isDirectory || dir.mkdirs())
+        val out=File(dir,photo.nameWithoutExtension+"_LED.jpg")
+        val crop=sample.crop
+        val factor=(960f/maxOf(crop.width,crop.height)).coerceIn(1f,6f)
+        val large=Bitmap.createScaledBitmap(crop,(crop.width*factor).roundToInt(),
+            (crop.height*factor).roundToInt(),true)
+        try {
+            out.outputStream().use { check(large.compress(Bitmap.CompressFormat.JPEG,97,it)) }
+            return out
+        } catch(e:Exception) { out.delete(); throw e }
+        finally { if(large!==crop)large.recycle() }
+    }
+
+    // Clean up manual control before the next shot, including after pause or cancellation.
+    suspend fun capture(box:LedBox?, output:File?, settings:LedSettings, compare:Boolean=false,
+        progress:(String)->Unit = {}): LedResult {
         resetIfNeeded()
-        require(compare == (output == null))
-        if (box == null) {
-            // Preserve the original V2 one-shot CameraX path. No decode or secondary capture.
-            val target = requireNotNull(output)
-            check(target.parentFile?.let { it.isDirectory || it.mkdirs() } == true)
+        require(compare==(output==null))
+        if (box==null) {
+            val target=requireNotNull(output)
+            check(target.parentFile?.let { it.isDirectory||it.mkdirs() }==true)
             take(target)
             return LedResult("기본 촬영")
         }
-        val work = File(context.cacheDir, "led-" + java.util.UUID.randomUUID())
-        check(work.mkdir()) { "임시 폴더 생성 실패" }
-        val first = File(work, "original.jpg")
+        val work=File(context.cacheDir,"led-"+java.util.UUID.randomUUID())
+        check(work.mkdir())
+        val first=File(work,"original.jpg")
+        val files=mutableListOf(first)
+        var metering="기본 측광"
+        val validFraming = box.displayRotation==rotation() &&
+            kotlin.math.abs((controller.zoomRatio)-1f)<.001f
         try {
-            take(first)
-            currentCoroutineContext().ensureActive()
-            val files = mutableListOf(first)
-            val result = try {
-                evaluate(box, compare, files)
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { LedResult("분석 실패 · 기본 사진 사용") }
-            currentCoroutineContext().ensureActive()
-            if (output != null) withContext(Dispatchers.IO) {
-                check(output.parentFile?.let { it.isDirectory || it.mkdirs() } == true)
-                Files.move(files[result.selected].toPath(), output.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            if (validFraming) {
+                progress("표시창 측광 및 초점 확인 중")
+                metering=try { sensor.meter(box) }
+                catch(e:CancellationException){throw e}
+                catch(_:Exception){"기본 측광"}
             }
-            return result
-        } finally { work.deleteRecursively() }
+            progress("기본 사진 촬영 중")
+            var fileMode=false
+            val firstData = try { sensor.take(first) }
+            catch (e:CancellationException){ throw e }
+            catch (_:Exception) {
+                // Keep the CameraX file capture route if the in-memory JPEG path is unavailable.
+                // A late callback from the timed-out capture must never delete its replacement.
+                fileMode=true
+                files[0]=File(work,"fallback.jpg")
+                take(files.first())
+                sensor.fromExif(files.first())
+            }
+            currentCoroutineContext().ensureActive()
+            val result = try {
+                if(!validFraming || rotation()!=box.displayRotation)
+                    LedResult("구도 변경 · 기본 사진 사용 · 다시 지정하세요")
+                else evaluate(box,compare,settings,files,firstData,fileMode,progress)
+            } catch(e:CancellationException){throw e}
+            catch(_:Exception){LedResult("분석 실패 · 기본 사진 사용")}
+            currentCoroutineContext().ensureActive()
+            val best=result.samples.getOrNull(result.selected)
+            val diag=listOf(metering,result.diagnostic).filter { it.isNotBlank() }.joinToString(" · ")
+            val trace=buildString {
+                appendLine(result.summary)
+                appendLine(diag)
+                result.samples.forEachIndexed { i,s ->
+                    appendLine(if(i==result.selected) "✓ "+s.label else s.label)
+                    appendLine(s.reading.text+s.verify)
+                    appendLine(s.stats)
+                }
+            }
+            prefs.edit().putString("last_trace",""+java.text.SimpleDateFormat(
+                "MM-dd HH:mm:ss",Locale.KOREA).format(java.util.Date())+
+                (if(compare) "  비교 촬영\n" else "  일반 촬영\n")+trace).apply()
+            if (output==null) return result.copy(diagnostic=diag)
+            return withContext(Dispatchers.IO) {
+                check(output.parentFile?.let { it.isDirectory||it.mkdirs() }==true)
+                val extra=if(settings.pair && best!=null)
+                    runCatching { writeDetail(output,best) }.getOrNull() else null
+                val full=files[if(extra!=null) 0 else result.selected]
+                try { Files.move(full.toPath(),output.toPath(),StandardCopyOption.REPLACE_EXISTING) }
+                catch(e:Exception){ extra?.delete();throw e }
+                val suffix=when {
+                    extra!=null -> " · 기본 전체 + 확대"
+                    settings.pair -> " · 확대 실패, 전체만 저장"
+                    else -> ""
+                }
+                LedResult(result.summary+suffix,detail=extra,diagnostic=diag)
+            }
+        } finally {
+            withContext(NonCancellable) {
+                if(validFraming)sensor.cancelMeter()
+                withContext(Dispatchers.IO){ work.deleteRecursively() }
+            }
+        }
     }
 
-    private suspend fun evaluate(box: LedBox, compare: Boolean, files: MutableList<File>): LedResult {
-        if (kotlin.math.abs((controller.zoomState.value?.zoomRatio ?: 1f) - 1f) >= 0.001f) {
-            return LedResult("줌 변경 · 기본 사진 사용 · 표시창을 다시 지정하세요")
+    private suspend fun evaluate(box:LedBox, compare:Boolean, settings:LedSettings,
+        files:MutableList<File>, first:Reading, fileMode:Boolean, progress:(String)->Unit):LedResult {
+        val base = inspect(files.first(),box,"기본",first)
+            ?: return LedResult("방향 또는 크기 변경 · 표시창을 다시 지정하세요")
+        val samples=mutableListOf(base)
+        if (!compare && !base.metrics.needsBracket) {
+            return LedResult(if(base.metrics.plausible)"기본 사진 유지" else "숫자 불확실 · 기본 사진",samples)
         }
-        val baseline = inspect(files.first(), box, "기본")
-            ?: return LedResult("화면 방향 또는 크기 변경 · 표시창을 다시 지정하세요")
-        val samples = mutableListOf(baseline)
-        if (!compare && !baseline.metrics.needsBracket) {
-            return LedResult(if (baseline.metrics.plausible) "기본 사진 유지" else "녹색 신호 불확실 · 기본 사진")
+        val limits=sensor.limits()
+        val key="${limits?.id}/${settings.iso}/${box.serialize()}"
+        val last=if(prefs.getString("cached_key",null)==key)prefs.getLong("cached_ns",0L) else null
+        val shots=settings.plan(limits,compare,last)
+        val started=SystemClock.elapsedRealtime()
+        var finished=false
+        var restored=true
+        var mismatch=0
+        val same={ rotation()==box.displayRotation }
+        fun canContinue()=same() && !finished && SystemClock.elapsedRealtime()-started<32_000
+        suspend fun candidate(label:String, requested:Shutter?=null) {
+            delay(200)
+            if(!canContinue())return
+            val file=File(files.first().parentFile,"option-${java.util.UUID.randomUUID()}.jpg")
+            val actual=if(fileMode) {
+                take(file)
+                sensor.fromExif(file)
+            } else sensor.take(file)
+            if (!same() || file.length()>10L*1024*1024) return
+            val sample=inspect(file,box,label,actual,requested) ?: return
+            samples+=sample; files+=file
+            if(requested!=null && actual.matches(requested)==false)mismatch++
+            if(!compare && sample.metrics.clear && LedPolicy.choose(samples.map { it.metrics })==samples.lastIndex)
+                finished=true
         }
-        val control = controller.cameraControl ?: return LedResult("카메라 준비 중 · 기본 사진", samples)
-        val state = controller.cameraInfo?.exposureState
-        if (state == null || !state.isExposureCompensationSupported) {
-            return LedResult("이 카메라는 노출 보정을 지원하지 않습니다", samples)
+        var mode=when {
+            !settings.useManual -> "EV 모드"
+            limits==null -> "수동 센서 미지원"
+            else -> "수동 센서 지원"
         }
-        val base = state.exposureCompensationIndex
-        val step = state.exposureCompensationStep.toDouble()
-        val targets = LedPolicy.steps(base, state.exposureCompensationRange.lower, step)
-        if (targets.isEmpty()) return LedResult("노출을 더 낮출 수 없습니다", samples)
-        val restored = exposure.run(
-            base, targets,
-            sameOrientation = { rotation() == box.displayRotation },
-            apply = { index -> setExposure(control, index) }
-        ) { index ->
-            delay(240L)
-            if (rotation() != box.displayRotation) return@run
-            val candidate = File(files.first().parentFile, "candidate-$index.jpg")
-            take(candidate)
-            if (candidate.length() > 10L * 1024 * 1024) return@run
-            val label = String.format(Locale.US, "%+.1f EV", (index - base) * step)
-            val sample = inspect(candidate, box, label) ?: return@run
-            samples.add(sample)
-            files.add(candidate)
+        if(shots.isNotEmpty()) {
+            var attempts=0
+            restored=manual.run(-1,shots.indices.toList(),{
+                // On devices that ignore AE_OFF, reserve two candidate slots for EV recovery.
+                canContinue() && (compare || mismatch<2 || mismatch<samples.size-1)
+            },{ idx ->
+                if(idx<0)sensor.restore() else {
+                    attempts++
+                    progress("노출 탐색 ${idx+1}/${shots.size} · ${shots[idx].label}")
+                    sensor.request(shots[idx])
+                }
+            }) { idx -> candidate("요청 "+shots[idx].label,shots[idx]) }
+            val failed=attempts-(samples.size-1)
+            if (mismatch>0)mode+=" · 요청 불일치 ${mismatch}건"
+            if (failed>0)mode+=" · 누락 ${failed}건"
         }
-        val pick = if (rotation() == box.displayRotation && baseline.metrics.needsBracket) {
-            LedPolicy.choose(samples.map { it.metrics })
-        } else 0
-        val note = when {
-            !restored -> "노출 복원 확인 필요 · 앱을 다시 여세요"
-            rotation() != box.displayRotation -> "촬영 중 방향 변경 · 기본 사진"
-            samples.size == 1 -> "노출 비교 실패 · 기본 사진"
-            !baseline.metrics.needsBracket -> "자동 촬영 시 추가 노출 생략 · 기본 사진"
-            !samples[pick].metrics.plausible -> "판독 불확실 · 기본 사진"
-            else -> "${samples.size}장 비교 · ${samples[pick].label} 선택"
+        val noManualShots = samples.size==1
+        val ignored = mismatch>0 && mismatch==samples.size-1
+        val control=controller.cameraControl
+        val state=controller.cameraInfo?.exposureState
+        // Only run EV after clearing manual overrides, and never append more than five options.
+        if (restored && (noManualShots || ignored) && canContinue() && samples.size<6 &&
+            control!=null && state!=null && state.isExposureCompensationSupported) {
+            val baseIndex=state.exposureCompensationIndex
+            val step=state.exposureCompensationStep.toDouble()
+            val ev=LedPolicy.steps(baseIndex,state.exposureCompensationRange.lower,step).take(6-samples.size)
+            if(ev.isNotEmpty())mode+=" · EV 보정"
+            restored=exposure.run(baseIndex,ev,::canContinue,{ setExposure(control,it) }) { idx ->
+                val name=String.format(Locale.US,"%+.1f EV",(idx-baseIndex)*step)
+                progress("노출 비교 · $name")
+                candidate(name)
+            }
         }
-        return LedResult(note, if (compare) samples else emptyList(), pick)
+        val pick=if(same() && base.metrics.needsBracket) LedPolicy.choose(samples.map { it.metrics }) else 0
+        val best=samples[pick]
+        val chosen=best.requested
+        if(!compare && restored && chosen!=null && best.metrics.clear &&
+            best.reading.matches(chosen)==true) {
+            prefs.edit().putString("cached_key",key).putLong("cached_ns",chosen.ns).apply()
+        }
+        val message=when {
+            !restored -> "노출 복원 미확인 · 다음 촬영 전 재시도"
+            !same() -> "방향 변경 · 기본 사진 사용"
+            samples.size==1 -> "기본 사진만 확보"
+            !base.metrics.needsBracket -> "일반 촬영 시 기본 사진 유지"
+            else -> "${samples.size}장 비교 · ${best.label} 선택"
+        } + (if(!best.metrics.clear)" · 판독 확인 필요" else "")
+        return LedResult(message,samples,pick,diagnostic=mode)
     }
 }

@@ -11,17 +11,17 @@ android {
         applicationId = "com.example.experimentmonitor"
         minSdk = 26
         targetSdk = 37
-        versionCode = 30002
-        versionName = "3.0.0-alpha02"
+        versionCode = 30101
+        versionName = "3.1.0-alpha01"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
         // Default Studio and field builds coexist with the lab's existing V2.
-        debug { applicationIdSuffix = ".v3test" }
+        debug { applicationIdSuffix = ".v31test" }
         create("field") {
             initWith(getByName("release"))
-            applicationIdSuffix = ".v3field"
+            applicationIdSuffix = ".v31field"
             isDebuggable = false
             signingConfig = signingConfigs.getByName("debug")
             matchingFallbacks += listOf("release")

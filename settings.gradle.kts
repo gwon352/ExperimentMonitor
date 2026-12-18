@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "ExperimentMonitorV3"
+rootProject.name = "ExperimentMonitorV31"
 include(":app")
