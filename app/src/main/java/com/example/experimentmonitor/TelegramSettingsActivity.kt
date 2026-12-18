@@ -261,6 +261,7 @@ class TelegramSettingsActivity : ComponentActivity() {
 
                                     val saved = preferences.edit()
                                         .putString("chat_id", target.id)
+                                        .remove("live_update_offset")
                                         .commit()
 
                                     if (saved) {
@@ -332,6 +333,7 @@ class TelegramSettingsActivity : ComponentActivity() {
 
                             preferences.edit()
                                 .remove("chat_id")
+                                .remove("live_update_offset")
                                 .apply()
 
                             tokenSaved = false

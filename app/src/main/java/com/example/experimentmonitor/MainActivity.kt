@@ -1,8 +1,8 @@
-
 package com.example.experimentmonitor
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.Context
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.WindowManager
@@ -25,6 +25,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.Slider
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,6 +37,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -44,10 +46,17 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 import android.content.Intent
 
-// 테스트: 1분 간격
-private const val CAPTURE_INTERVAL_MS = 30 * 60 * 1000L
+// 자동 촬영 간격 기본값 (분)
+private const val DEFAULT_CAPTURE_INTERVAL_MINUTES = 30
+
+private enum class CaptureReason {
+    MANUAL,
+    AUTO,
+    LIVE
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -116,8 +125,30 @@ fun CameraScreen(activity: ComponentActivity) {
 
     val sendScope = rememberCoroutineScope()
 
+    var queuedLive by remember {
+        mutableIntStateOf(0)
+    }
+
+    var receiverEnabled by remember {
+        mutableStateOf(
+            activity.lifecycle.currentState.isAtLeast(
+                Lifecycle.State.RESUMED
+            )
+        )
+    }
+
+    val telegramReceiver = remember(activity) {
+        TelegramCommandReceiver(activity.applicationContext)
+    }
+
     var status by remember {
         mutableStateOf("촬영 준비 완료")
+    }
+
+    var pendingNoticeCount by remember {
+        mutableIntStateOf(
+            FailureNoticeManager.pendingCount(activity.applicationContext)
+        )
     }
 
     var isSaving by remember {
@@ -139,6 +170,20 @@ fun CameraScreen(activity: ComponentActivity) {
     var lastCapture by remember {
         mutableStateOf("아직 없음")
     }
+
+    // 자동 촬영 시작 전에 선택하는 간격 (1~60분, 앱 재실행 후에도 유지)
+    val capturePreferences = remember(activity) {
+        activity.getSharedPreferences("capture_settings", Context.MODE_PRIVATE)
+    }
+    var captureIntervalMinutes by remember {
+        mutableIntStateOf(
+            capturePreferences.getInt(
+                "capture_interval_minutes",
+                DEFAULT_CAPTURE_INTERVAL_MINUTES
+            ).coerceIn(1, 60)
+        )
+    }
+    val captureIntervalMs = captureIntervalMinutes * 60_000L
 
     // CameraX 설정
     val cameraController = remember(activity) {
@@ -164,7 +209,14 @@ fun CameraScreen(activity: ComponentActivity) {
     // 앱이 화면에서 벗어나면 자동 촬영 중지
     DisposableEffect(activity) {
         val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                receiverEnabled = true
+            }
+
             if (event == Lifecycle.Event.ON_PAUSE) {
+                receiverEnabled = false
+                telegramReceiver.stop()
+
                 if (autoRunning) {
                     autoRunning = false
                     nextCaptureAt = 0L
@@ -177,6 +229,8 @@ fun CameraScreen(activity: ComponentActivity) {
         activity.lifecycle.addObserver(observer)
 
         onDispose {
+            receiverEnabled = false
+            telegramReceiver.stop()
             activity.lifecycle.removeObserver(observer)
         }
     }
@@ -201,7 +255,7 @@ fun CameraScreen(activity: ComponentActivity) {
     }
 
     // 사진 촬영 공통 함수
-    val capturePhoto: () -> Unit = {
+    val capturePhoto: (CaptureReason) -> Unit = { reason ->
 
         if (!isSaving) {
             isSaving = true
@@ -253,18 +307,34 @@ fun CameraScreen(activity: ComponentActivity) {
                                 try {
                                     TelegramPhotoSender.sendLatestPhoto(
                                         activity,
-                                        photoFile
+                                        photoFile,
+                                        onStatus = { message ->
+                                            status = message
+                                        }
                                     )
                                     status = "텔레그램 전송 성공: ${photoFile.name}"
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (e: Exception) {
-                                    status = "사진 저장됨 / 텔레그램 전송 실패"
+                                    try {
+                                        pendingNoticeCount = FailureNoticeManager.recordFailure(
+                                            activity.applicationContext,
+                                            photoFile,
+                                            displayTime,
+                                            reason.name,
+                                            autoRunning
+                                        )
+                                        status = "사진 전송 최종 실패 · 오류 알림 보관"
+                                    } catch (_: Exception) {
+                                        status = "사진 전송 실패 · 오류 기록 저장 실패"
+                                    }
                                 }
                             }
 
-                            if (autoRunning) {
+                            if (autoRunning && reason == CaptureReason.AUTO) {
                                 nextCaptureAt =
                                     SystemClock.elapsedRealtime() +
-                                            CAPTURE_INTERVAL_MS
+                                            captureIntervalMs
                             }
                         }
 
@@ -274,10 +344,10 @@ fun CameraScreen(activity: ComponentActivity) {
                             isSaving = false
                             status = "촬영 오류: ${exception.message}"
 
-                            if (autoRunning) {
+                            if (autoRunning && reason == CaptureReason.AUTO) {
                                 nextCaptureAt =
                                     SystemClock.elapsedRealtime() +
-                                            CAPTURE_INTERVAL_MS
+                                            captureIntervalMs
                             }
                         }
                     }
@@ -286,11 +356,71 @@ fun CameraScreen(activity: ComponentActivity) {
                 isSaving = false
                 status = "촬영 실패: ${e.message}"
 
-                if (autoRunning) {
+                if (autoRunning && reason == CaptureReason.AUTO) {
                     nextCaptureAt =
                         SystemClock.elapsedRealtime() +
-                                CAPTURE_INTERVAL_MS
+                                captureIntervalMs
                 }
+            }
+        }
+    }
+
+    // 원격 촬영 요청 대기열
+    val latestCapture by rememberUpdatedState(capturePhoto)
+
+    LaunchedEffect(queuedLive, isSaving) {
+        if (!isSaving && queuedLive > 0) {
+            queuedLive--
+            latestCapture(CaptureReason.LIVE)
+        }
+    }
+
+    // 텔레그램 원격 명령 수신
+    LaunchedEffect(receiverEnabled) {
+        if (receiverEnabled) {
+            try {
+                telegramReceiver.listen(
+                    onLive = {
+                        queuedLive++
+                        status = "원격 촬영 요청 수신"
+                    },
+                    onStop = {
+                        if (autoRunning) {
+                            autoRunning = false
+                            nextCaptureAt = 0L
+                            remainingSeconds = 0
+                            status = "텔레그램 명령으로 자동 촬영 중지"
+                        } else {
+                            status = "자동 촬영이 이미 중지된 상태"
+                        }
+                    }
+                )
+            } finally {
+                telegramReceiver.stop()
+            }
+        }
+    }
+
+    // 앱이 켜져 있는 동안 보관된 실패 알림 발송 시도 (30초 간격)
+    LaunchedEffect(receiverEnabled) {
+        if (receiverEnabled) {
+            while (isActive) {
+                try {
+                    val sent = FailureNoticeManager.flushPending(
+                        activity.applicationContext
+                    )
+                    pendingNoticeCount = FailureNoticeManager.pendingCount(
+                        activity.applicationContext
+                    )
+                    if (sent > 0) {
+                        status = "보관된 전송 실패 알림 ${sent}건 전송 완료"
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // 알림 전송 오류는 카메라 촬영을 중단하지 않는다.
+                }
+                delay(30_000L)
             }
         }
     }
@@ -304,7 +434,7 @@ fun CameraScreen(activity: ComponentActivity) {
             if (!isSaving &&
                 (nextCaptureAt == 0L || now >= nextCaptureAt)
             ) {
-                capturePhoto()
+                capturePhoto(CaptureReason.AUTO)
             }
 
             val millisLeft = if (nextCaptureAt > 0L) {
@@ -364,6 +494,14 @@ fun CameraScreen(activity: ComponentActivity) {
             style = MaterialTheme.typography.bodySmall
         )
 
+        if (pendingNoticeCount > 0) {
+            Text(
+                text = "미발송 오류 알림: ${pendingNoticeCount}건",
+                color = Color.Yellow,
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+
         Spacer(Modifier.height(4.dp))
 
         Text(
@@ -380,8 +518,8 @@ fun CameraScreen(activity: ComponentActivity) {
                     "자동 촬영 중..."
                 } else {
                     "다음 촬영까지: " +
-                        "${remainingSeconds / 60}분 " +
-                        "${remainingSeconds % 60}초"
+                            "${remainingSeconds / 60}분 " +
+                            "${remainingSeconds % 60}초"
                 }
             } else {
                 "자동 촬영 중지 상태"
@@ -390,7 +528,34 @@ fun CameraScreen(activity: ComponentActivity) {
             style = MaterialTheme.typography.bodySmall
         )
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(6.dp))
+
+        Text(
+            text = "자동 촬영 간격: ${captureIntervalMinutes}분",
+            color = Color.White,
+            style = MaterialTheme.typography.bodySmall
+        )
+
+        Slider(
+            value = captureIntervalMinutes.toFloat(),
+            onValueChange = { value ->
+                if (!autoRunning) {
+                    val minutes = value.roundToInt().coerceIn(1, 60)
+                    if (minutes != captureIntervalMinutes) {
+                        captureIntervalMinutes = minutes
+                        capturePreferences.edit()
+                            .putInt("capture_interval_minutes", minutes)
+                            .apply()
+                    }
+                }
+            },
+            valueRange = 1f..60f,
+            steps = 58,
+            enabled = !autoRunning,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(Modifier.height(4.dp))
 
         // 수동 촬영 및 자동 촬영 버튼
         Row(
@@ -398,7 +563,7 @@ fun CameraScreen(activity: ComponentActivity) {
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
-                onClick = { capturePhoto() },
+                onClick = { capturePhoto(CaptureReason.MANUAL) },
                 enabled = !isSaving && !autoRunning,
                 modifier = Modifier.weight(1f)
             ) {
