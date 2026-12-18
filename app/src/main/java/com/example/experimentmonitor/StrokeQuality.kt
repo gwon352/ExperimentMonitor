@@ -10,24 +10,27 @@ internal data class StrokeQuality(
     val width: Int, val height: Int, val lit: Int, val greenLit: Int,
     val clippedRatio: Double, val whiteRatio: Double,
     val pieces: Int, val holes: Int, val dot: Boolean,
-    val edge: Double, val rows: Int, val cols: Int
+    val edge: Double, val rows: Int, val cols: Int, val level: Int
 ) {
     val density get() = lit.toDouble() / max(1,width * height)
     val distinct get() = holes > 0 || pieces >= 2
     val usable get() = width >= 12 && height >= 6 && greenLit >= 8 &&
         density in 0.024..0.81 && distinct && whiteRatio < .20
-    val score get() = 26 * edge +
-        14 * min(1.0, pieces / 3.0) + 12 * min(1.0, holes / 4.0) +
-        (if (dot) 7.0 else 0.0) - 39 * clippedRatio - 18 * whiteRatio -
-        24 * ((density - .58)/.35).coerceIn(0.0,1.0) - 2 * (pieces-22).coerceIn(0,10)
+    // An expanded halo is not evidence of the expected dimensions of the digits.
+    // Green clipping alone may still leave intact (and useful) segment boundaries.
+    val canGuide get() = usable && whiteRatio < .08 && density <= .72 && level >= 125
 
-    // Keep a dark or partially scanned candidate from winning merely by eliminating clipping.
+    // A dimmer frame often splits a connected number into multiple components.
+    // A split or a possible decimal is weak evidence, not an exposure target.
+    val score get() = 22 * edge +
+        4 * min(1.0, pieces / 3.0) + 12 * min(1.0, holes / 4.0) +
+        (if (dot) 2.0 else 0.0) - 40 * clippedRatio - 26 * whiteRatio -
+        12 * ((density - .64)/.26).coerceIn(0.0,1.0) - 2 * (pieces-22).coerceIn(0,10)
+
     fun keepsShapeOf(ref: StrokeQuality): Boolean {
         if (!usable) return false
-        if (ref.lit == 0) return true
-        if (ref.dot && ref.whiteRatio < .15 && !dot) return false
-        if (width < ref.width*.60 || height < ref.height*.54) return false
-        if (ref.usable && ref.whiteRatio < .08 && lit < ref.lit*.25) return false
+        if (!ref.canGuide) return true
+        if (width < ref.width*.60 || height < ref.height*.54 || lit < ref.lit*.25) return false
         fun retained(now: Int, was: Int): Boolean {
             // Tolerate a one-bin shift as the handset settles.
             val padded = now or (now shl 1) or (now ushr 1)
@@ -37,12 +40,13 @@ internal data class StrokeQuality(
     }
 
     companion object {
-        val EMPTY = StrokeQuality(0,0,0,0,0.0,0.0,0,0,false,0.0,0,0)
+        val EMPTY = StrokeQuality(0,0,0,0,0.0,0.0,0,0,false,0.0,0,0,0)
         fun inspect(pixels:IntArray, w:Int, peak:Int): StrokeQuality {
             val h = pixels.size/w
             val minG = max(56,(peak*.65).toInt())
             val light = IntArray(pixels.size)
             val mask = BooleanArray(pixels.size)
+            val core = IntArray(256)
             var count=0; var saturated=0; var white=0; var green=0
             var l=w; var r=0; var t=h; var b=0
             val xc=IntArray(16); val yc=IntArray(10)
@@ -58,13 +62,20 @@ internal data class StrokeQuality(
                 if(g<minG) continue
                 val x=i%w; val y=i/w
                 l=min(l,x); r=max(r,x); t=min(t,y); b=max(b,y)
-                mask[i]=true; count++
+                mask[i]=true; count++; core[g]++
                 if(isGreen)green++
                 if(g>=250)saturated++
                 if(hot)white++
                 xc[x*16/w]++; yc[y*10/h]++
             }
             if (count<4) return EMPTY
+            // 75th percentile of the lit strokes only. Black margins do not dilute it.
+            var level=0
+            var remaining=(3*count+3)/4
+            while (remaining > core[level]) {
+                remaining -= core[level]
+                level++
+            }
             val bw=r-l+1; val bh=b-t+1
             val minArea=max(2,count/1400)
             fun occupied(a:IntArray):Int {
@@ -116,7 +127,7 @@ internal data class StrokeQuality(
             }
             return StrokeQuality(bw,bh,count,green,saturated.toDouble()/count,white.toDouble()/count,
                 pieces,holes,dot,(energy/max(1.0,magnitude*4*peak)).coerceIn(0.0,1.0),
-                occupied(yc),occupied(xc))
+                occupied(yc),occupied(xc),level)
         }
     }
 }

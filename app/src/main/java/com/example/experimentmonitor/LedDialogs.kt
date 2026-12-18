@@ -127,7 +127,7 @@ internal fun CompareDisplay(result: LedResult, dismiss: () -> Unit) {
                             color=Muted,style=MaterialTheme.typography.bodySmall)
                     }
                 }
-                Text("비교 사진은 전송하지 않습니다. ‘획 포화’는 밝은 획 중 녹색 채널이 포화된 비율입니다. 숫자와 소수점을 직접 확인하세요.",
+                Text("비교 사진은 전송하지 않습니다. 획 누락과 번짐을 먼저 확인하고, 적정 노출 후보끼리 점수를 비교합니다. 점 후보는 소수점으로 확정한 값이 아닙니다.",
                     color=Muted,style=MaterialTheme.typography.bodySmall)
             }
         }
@@ -187,10 +187,10 @@ internal fun ExposureDialog(
                 }
                 HorizontalDivider(color=Slate)
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-                    Text("기본 전체 + 표시창 확대",color=Color.White,modifier=Modifier.weight(1f))
+                    Text("선택 전체 + 표시창 확대",color=Color.White,modifier=Modifier.weight(1f))
                     Switch(checked=choice.pair,onCheckedChange={choice=choice.copy(pair=it)})
                 }
-                Text(if(choice.pair)"기본 전체 사진과 선택한 표시창을 각각 저장하고 두 장을 전송합니다."
+                Text(if(choice.pair)"선택한 사진 한 장에서 전체와 표시창 확대본을 각각 저장하고 전송합니다."
                     else "선택한 전체 사진 한 장만 저장하고 전송합니다.",
                     color=Muted,style=MaterialTheme.typography.bodySmall)
                 HorizontalDivider(color=Slate)

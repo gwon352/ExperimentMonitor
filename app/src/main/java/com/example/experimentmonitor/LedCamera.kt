@@ -34,7 +34,7 @@ import kotlin.math.roundToInt
 internal data class Snapshot(val bitmap: Bitmap, val rotation: Int)
 internal data class LedSample(
     val label:String, val crop:Bitmap, val metrics:LedMetrics,
-    val reading:Reading, val requested:Shutter? = null
+    val reading:Reading, val requested:Shutter? = null, val reason:String = ""
 ) {
     val verify get() = when {
         requested == null -> ""
@@ -44,7 +44,8 @@ internal data class LedSample(
     }
     val stats get() = String.format(Locale.KOREA,
         "획 포화 %.1f%% · 빈 공간 %d · 점 후보 %s · 점수 %.1f", metrics.shape.clippedRatio*100,
-        metrics.shape.holes, if(metrics.shape.dot) "있음" else "없음",metrics.score)
+        metrics.shape.holes, if(metrics.shape.dot) "있음" else "없음",metrics.score) +
+        "\n획 밝기 ${metrics.shape.level}/255" + if(reason.isBlank()) "" else " · $reason"
 }
 
 internal data class LedResult(
@@ -282,11 +283,12 @@ internal class LedCamera(
                 check(output.parentFile?.let { it.isDirectory||it.mkdirs() }==true)
                 val extra=if(settings.pair && best!=null)
                     runCatching { writeDetail(output,best) }.getOrNull() else null
-                val full=files[if(extra!=null) 0 else result.selected]
+                // Full frame and detail must come from exactly the same exposure.
+                val full=files[result.selected]
                 try { Files.move(full.toPath(),output.toPath(),StandardCopyOption.REPLACE_EXISTING) }
                 catch(e:Exception){ extra?.delete();throw e }
                 val suffix=when {
-                    extra!=null -> " · 기본 전체 + 확대"
+                    extra!=null -> " · 선택 전체 + 확대"
                     settings.pair -> " · 확대 실패, 전체만 저장"
                     else -> ""
                 }
@@ -306,18 +308,18 @@ internal class LedCamera(
             ?: return LedResult("방향 또는 크기 변경 · 표시창을 다시 지정하세요")
         val samples=mutableListOf(base)
         if (!compare && !base.metrics.needsBracket) {
-            return LedResult(if(base.metrics.plausible)"기본 사진 유지" else "숫자 불확실 · 기본 사진",samples)
+            val note=if(base.metrics.clear) "기본 사진 유지" else "기본 사진 유지 · 판독 확인 필요"
+            return LedResult(note,listOf(base.copy(reason="추가 촬영 생략")))
         }
         val limits=sensor.limits()
-        val key="${limits?.id}/${settings.iso}/${box.serialize()}"
+        val key="a2/${limits?.id}/${settings.iso}/${box.serialize()}"
         val last=if(prefs.getString("cached_key",null)==key)prefs.getLong("cached_ns",0L) else null
         val shots=settings.plan(limits,compare,last)
         val started=SystemClock.elapsedRealtime()
-        var finished=false
         var restored=true
         var mismatch=0
         val same={ rotation()==box.displayRotation }
-        fun canContinue()=same() && !finished && SystemClock.elapsedRealtime()-started<32_000
+        fun canContinue()=same() && SystemClock.elapsedRealtime()-started<32_000
         suspend fun candidate(label:String, requested:Shutter?=null) {
             delay(200)
             if(!canContinue())return
@@ -330,8 +332,6 @@ internal class LedCamera(
             val sample=inspect(file,box,label,actual,requested) ?: return
             samples+=sample; files+=file
             if(requested!=null && actual.matches(requested)==false)mismatch++
-            if(!compare && sample.metrics.clear && LedPolicy.choose(samples.map { it.metrics })==samples.lastIndex)
-                finished=true
         }
         var mode=when {
             !settings.useManual -> "EV 모드"
@@ -371,8 +371,14 @@ internal class LedCamera(
                 candidate(name)
             }
         }
-        val pick=if(same() && base.metrics.needsBracket) LedPolicy.choose(samples.map { it.metrics }) else 0
-        val best=samples[pick]
+        // The cache only sets capture order. Rank all available frames together, including
+        // in normal, scheduled and /live captures, once the bracket has been started.
+        val stable=same()
+        val decision=if(stable) LedPolicy.select(samples.map { it.metrics })
+            else LedDecision(0,samples.indices.map { if(it==0) "방향 변경 · 기본 보관" else "제외 · 방향 변경" })
+        val pick=decision.index
+        val ranked=samples.mapIndexed { i, sample -> sample.copy(reason=decision.reasons[i]) }
+        val best=ranked[pick]
         val chosen=best.requested
         if(!compare && restored && chosen!=null && best.metrics.clear &&
             best.reading.matches(chosen)==true) {
@@ -380,11 +386,11 @@ internal class LedCamera(
         }
         val message=when {
             !restored -> "노출 복원 미확인 · 다음 촬영 전 재시도"
-            !same() -> "방향 변경 · 기본 사진 사용"
+            !stable -> "방향 변경 · 기본 사진 사용"
             samples.size==1 -> "기본 사진만 확보"
-            !base.metrics.needsBracket -> "일반 촬영 시 기본 사진 유지"
             else -> "${samples.size}장 비교 · ${best.label} 선택"
         } + (if(!best.metrics.clear)" · 판독 확인 필요" else "")
-        return LedResult(message,samples,pick,diagnostic=mode)
+        if(compare && !base.metrics.needsBracket) mode+=" · 일반 촬영은 기본 사진만 사용"
+        return LedResult(message,ranked,pick,diagnostic=mode)
     }
 }

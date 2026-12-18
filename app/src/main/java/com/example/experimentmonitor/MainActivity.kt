@@ -485,7 +485,7 @@ fun CameraScreen(activity: ComponentActivity) {
     val preview: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("EM 3.1", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Text("EM 3.1 α2", color = Color.White, style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.width(10.dp))
                 Text(if (ledBox == null) "기본" else if (settings.useManual) "LED 자동 · ISO ${settings.iso}" else "LED · EV", color = if (ledBox == null) Color.LightGray else Mint,
                     style = MaterialTheme.typography.labelMedium)

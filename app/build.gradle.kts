@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.experimentmonitor"
         minSdk = 26
         targetSdk = 37
-        versionCode = 30101
-        versionName = "3.1.0-alpha01"
+        versionCode = 30102
+        versionName = "3.1.0-alpha02"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

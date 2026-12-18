@@ -42,14 +42,20 @@ internal data class LedMetrics(
     val peak: Int, val shape: StrokeQuality
 ) {
     val plausible get() = green >= .0007 && peak >= 72 && contrast >= 30 && shape.usable
+    val dim get() = shape.level < 170 || contrast < 70
     val needsBracket get() = shape.lit >= 6 && (green >= .0004 || white >= .0004) &&
-        (shape.clippedRatio > .055 || shape.whiteRatio > .025 ||
-            !shape.distinct || shape.density>.64 || shape.edge < .27)
-    val score get() = shape.score + 14 * min(1.0,contrast/120.0) +
-        12 * min(1.0,peak/140.0) - (if(peak<92) 12.0 else 0.0)
-    val clear get() = plausible && !needsBracket && score >= 53 &&
-        (shape.holes>=2 || shape.pieces>=3)
+        (shape.level < 185 || contrast < 70 || !plausible || shape.clippedRatio > .055 || shape.whiteRatio > .025 ||
+            shape.density > .64 || shape.edge < .27)
+    val score get() = shape.score + 12 * min(1.0, contrast / 218.0) +
+        24 * min(1.0, shape.level / 225.0) -
+        20 * ((205 - shape.level) / 80.0).coerceIn(0.0, 1.0)
+    val balanced get() = plausible && !dim && shape.clippedRatio <= .10 &&
+        shape.whiteRatio <= .025 && shape.density <= .72 && shape.edge >= .22
+    val clear get() = balanced && !needsBracket && score >= 46 &&
+        (shape.holes >= 2 || shape.pieces >= 3)
 }
+
+internal data class LedDecision(val index: Int, val reasons: List<String>)
 
 internal object LedPolicy {
     /** Decode the same power-of-two preview for both region selection and scoring. */
@@ -97,15 +103,51 @@ internal object LedPolicy {
             StrokeQuality.inspect(argb,width,peak))
     }
 
-    fun choose(samples: List<LedMetrics>): Int {
-        val baseline = samples.first()
-        var winner = 0
-        var best = if (baseline.plausible) baseline.score + 2.0 else 22.0
-        for (i in 1 until samples.size) {
-            val m=samples[i]
-            if (!m.plausible || !m.shape.keepsShapeOf(baseline.shape)) continue
-            if (m.score > best) { winner=i; best=m.score }
+    fun choose(samples: List<LedMetrics>): Int = select(samples).index
+
+    /** Index 0 is the original exposure and the last resort if no candidate is credible. */
+    fun select(samples: List<LedMetrics>): LedDecision {
+        val base = samples.first()
+        val reference = base.shape.takeIf { base.plausible && it.canGuide }
+        val peers = samples.drop(1).filter { it.plausible && it.shape.canGuide }
+
+        fun exclude(m: LedMetrics): String? {
+            val s = m.shape
+            if (s.whiteRatio >= .08) return "백색 번짐"
+            if (!m.plausible) return "숫자 형태 불확실"
+            if (s.level < 125) return "획이 너무 어두움"
+            if (reference != null) {
+                if (!s.keepsShapeOf(reference)) return "획 누락 의심"
+                if (reference.dot && !s.dot) return "기본 사진의 점 후보 누락"
+            } else if (peers.isNotEmpty()) {
+                // Count the candidate's own vote. A full frame can retain a partial
+                // frame's rows, but a partial frame cannot retain a full frame's rows.
+                // Do not require a decimal detected only in the dimmest frame.
+                val support = peers.count { s.keepsShapeOf(it.shape) }
+                if (support * 2 <= peers.size) return "다른 후보와 획 위치 불일치"
+            }
+            return null
         }
-        return winner
+
+        val excluded = samples.map(::exclude)
+        val eligible = samples.indices.filter { excluded[it] == null }
+        val winner = eligible.maxWithOrNull(
+            compareBy<Int> { samples[it].balanced }
+                .thenBy { samples[it].score }
+                .thenBy { samples[it].shape.level }
+        ) ?: 0
+        val reasons = samples.mapIndexed { i, m ->
+            when {
+                eligible.isEmpty() && i == 0 -> "유효 후보 없음 · 기본 보관"
+                excluded[i] != null -> "제외 · ${excluded[i]}"
+                i == winner && m.balanced -> "선택 · 밝기와 획 보존"
+                i == winner -> "선택 · 판독 확인 필요"
+                m.dim -> "획 밝기 또는 대비 부족"
+                m.shape.clippedRatio > .10 -> "획 포화 높음"
+                !m.balanced -> "번짐 또는 경계 불명확"
+                else -> "적정 노출 · 점수 비교"
+            }
+        }
+        return LedDecision(winner, reasons)
     }
 }
