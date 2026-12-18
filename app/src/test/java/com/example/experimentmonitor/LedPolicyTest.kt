@@ -28,6 +28,20 @@ class LedPolicyTest {
         return LedPolicy.measure(IntArray(px.size) { px[it] shl 8 }, width)
     }
 
+    @Test fun jpegSampleSizeIsPositiveAndBoundedInBothOrientations() {
+        assertEquals(1, LedPolicy.decodeSampleSize(640, 480))
+        assertEquals(1, LedPolicy.decodeSampleSize(2048, 1536))
+        assertEquals(2, LedPolicy.decodeSampleSize(3024, 4032))
+        assertEquals(2, LedPolicy.decodeSampleSize(4032, 3024))
+        assertEquals(4, LedPolicy.decodeSampleSize(4097, 3072))
+        assertEquals(8, LedPolicy.decodeSampleSize(12000, 9000))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun invalidJpegDimensionsAreRejected() {
+        LedPolicy.decodeSampleSize(0, -1)
+    }
+
     @Test fun respectsDeviceStepAndRange() {
         assertEquals(listOf(-3, -6), LedPolicy.steps(0, -12, 1.0 / 3))
         assertEquals(listOf(-2, -3), LedPolicy.steps(0, -3, 0.5))

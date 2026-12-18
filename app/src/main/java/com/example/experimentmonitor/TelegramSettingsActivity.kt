@@ -85,7 +85,6 @@ class TelegramSettingsActivity : ComponentActivity() {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .safeDrawingPadding()
                         .verticalScroll(rememberScrollState())
                         .padding(20.dp),
                     verticalArrangement =
@@ -132,7 +131,6 @@ class TelegramSettingsActivity : ComponentActivity() {
 
                                     preferences.edit()
                                         .remove("chat_id")
-                                        .remove("live_update_offset")
                                         .apply()
 
                                     tokenInput = ""
@@ -263,6 +261,7 @@ class TelegramSettingsActivity : ComponentActivity() {
 
                                     val saved = preferences.edit()
                                         .putString("chat_id", target.id)
+                                        .remove("live_update_offset")
                                         .commit()
 
                                     if (saved) {
@@ -606,6 +605,6 @@ internal class TelegramTokenStore(
     fun clearToken() {
         prefs.edit()
             .remove(prefKey)
-            .apply()
+            .commit()
     }
 }

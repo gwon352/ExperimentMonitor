@@ -12,7 +12,6 @@ import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -43,12 +42,27 @@ internal class LedCamera(
 ) {
     private val executor = ContextCompat.getMainExecutor(context)
 
-    private var restoreIndex: Int? = null
+    private val exposure = ExposureSequence()
     private suspend fun resetIfNeeded() {
-        val index = restoreIndex ?: return
-        val control = controller.cameraControl ?: throw IOException("카메라 준비 중")
-        if (!setExposure(control, index)) throw IOException("노출 복원 실패 · 앱을 다시 여세요")
-        restoreIndex = null
+        exposure.recover { index ->
+            val control = controller.cameraControl ?: throw IOException("카메라 준비 중")
+            setExposure(control, index)
+        }
+    }
+
+    private suspend fun prepareRegion() {
+        val zoom = controller.zoomState.value?.zoomRatio ?: 1f
+        if (kotlin.math.abs(zoom - 1f) < 0.001f) return
+        val ready = withTimeoutOrNull(2000L) {
+            val future = controller.setZoomRatio(1f)
+            suspendCancellableCoroutine<Boolean> { c ->
+                future.addListener({
+                    if (c.isActive) c.resume(runCatching { future.get() }.isSuccess)
+                }, executor)
+            }
+        }
+        check(ready == true) { "1배 줌으로 변경한 뒤 다시 지정하세요" }
+        delay(200L)
     }
 
     private suspend fun take(file: File) {
@@ -90,9 +104,8 @@ internal class LedCamera(
         BitmapFactory.decodeFile(file.path, options)
         require(options.outWidth > 0 && options.outHeight > 0) { "사진을 열 수 없습니다" }
         options.inJustDecodeBounds = false
-        while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > 2048) {
-            options.inSampleSize *= 2
-        }
+        // Android permits an unset (zero) inSampleSize. Always compute our own positive value.
+        options.inSampleSize = LedPolicy.decodeSampleSize(options.outWidth, options.outHeight)
         val src = requireNotNull(BitmapFactory.decodeFile(file.path, options))
         val exif = ExifInterface(file)
         if (exif.rotationDegrees == 0 && !exif.isFlipped) return src
@@ -107,6 +120,7 @@ internal class LedCamera(
 
     suspend fun setup(): Snapshot {
         resetIfNeeded()
+        prepareRegion()
         val file = File.createTempFile("roi-", ".jpg", context.cacheDir)
         val r = rotation()
         try {
@@ -147,6 +161,14 @@ internal class LedCamera(
     // Only normal captures are committed to filesDir. Setup and comparison never call Telegram.
     suspend fun capture(box: LedBox?, output: File?, compare: Boolean = false): LedResult {
         resetIfNeeded()
+        require(compare == (output == null))
+        if (box == null) {
+            // Preserve the original V2 one-shot CameraX path. No decode or secondary capture.
+            val target = requireNotNull(output)
+            check(target.parentFile?.let { it.isDirectory || it.mkdirs() } == true)
+            take(target)
+            return LedResult("기본 촬영")
+        }
         val work = File(context.cacheDir, "led-" + java.util.UUID.randomUUID())
         check(work.mkdir()) { "임시 폴더 생성 실패" }
         val first = File(work, "original.jpg")
@@ -154,7 +176,7 @@ internal class LedCamera(
             take(first)
             currentCoroutineContext().ensureActive()
             val files = mutableListOf(first)
-            val result = if (box == null) LedResult("기본 촬영") else try {
+            val result = try {
                 evaluate(box, compare, files)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { LedResult("분석 실패 · 기본 사진 사용") }
@@ -168,6 +190,9 @@ internal class LedCamera(
     }
 
     private suspend fun evaluate(box: LedBox, compare: Boolean, files: MutableList<File>): LedResult {
+        if (kotlin.math.abs((controller.zoomState.value?.zoomRatio ?: 1f) - 1f) >= 0.001f) {
+            return LedResult("줌 변경 · 기본 사진 사용 · 표시창을 다시 지정하세요")
+        }
         val baseline = inspect(files.first(), box, "기본")
             ?: return LedResult("화면 방향 또는 크기 변경 · 표시창을 다시 지정하세요")
         val samples = mutableListOf(baseline)
@@ -183,31 +208,20 @@ internal class LedCamera(
         val step = state.exposureCompensationStep.toDouble()
         val targets = LedPolicy.steps(base, state.exposureCompensationRange.lower, step)
         if (targets.isEmpty()) return LedResult("노출을 더 낮출 수 없습니다", samples)
-        var restored: Boolean
-        restoreIndex = base
-        try {
-            for (index in targets) {
-                currentCoroutineContext().ensureActive()
-                if (rotation() != box.displayRotation) break
-                if (!setExposure(control, index)) continue
-                delay(240)
-                val candidate = File(files.first().parentFile, "candidate-$index.jpg")
-                val sample = try {
-                    take(candidate)
-                    if (candidate.length() > 10L * 1024 * 1024) continue
-                    inspect(candidate, box, String.format(Locale.US, "%+.1f EV", (index - base) * step))
-                } catch (e: CancellationException) { throw e }
-                catch (_: Exception) { null }
-                if (sample != null) {
-                    samples.add(sample)
-                    files.add(candidate)
-                }
-            }
-        } finally {
-            restored = withContext(NonCancellable) {
-                setExposure(control, base) || setExposure(control, base)
-            }
-            if (restored) restoreIndex = null
+        val restored = exposure.run(
+            base, targets,
+            sameOrientation = { rotation() == box.displayRotation },
+            apply = { index -> setExposure(control, index) }
+        ) { index ->
+            delay(240L)
+            if (rotation() != box.displayRotation) return@run
+            val candidate = File(files.first().parentFile, "candidate-$index.jpg")
+            take(candidate)
+            if (candidate.length() > 10L * 1024 * 1024) return@run
+            val label = String.format(Locale.US, "%+.1f EV", (index - base) * step)
+            val sample = inspect(candidate, box, label) ?: return@run
+            samples.add(sample)
+            files.add(candidate)
         }
         val pick = if (rotation() == box.displayRotation && baseline.metrics.needsBracket) {
             LedPolicy.choose(samples.map { it.metrics })

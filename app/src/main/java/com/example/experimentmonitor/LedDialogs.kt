@@ -44,7 +44,7 @@ internal fun SelectDisplay(
             horizontalAlignment = Alignment.CenterHorizontally) {
             Text("숫자 중앙을 누르거나 표시창을 드래그하세요", color = Color.White,
                 style = MaterialTheme.typography.titleSmall)
-            Text("숫자와 소수점을 모두 포함하세요. 이 사진은 전송되지 않습니다.", color = Muted,
+            Text("1배 기준 · 숫자와 소수점을 모두 포함하세요. 설정 사진은 전송하지 않습니다.", color = Muted,
                 style = MaterialTheme.typography.bodySmall)
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp),
                 contentAlignment = Alignment.Center) {

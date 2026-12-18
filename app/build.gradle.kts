@@ -8,27 +8,40 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.example.experimentmonitor.ledtest"
+        applicationId = "com.example.experimentmonitor"
         minSdk = 26
         targetSdk = 37
-        versionCode = 30001
-        versionName = "3.0.0-alpha01"
+        versionCode = 30002
+        versionName = "3.0.0-alpha02"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+
     buildTypes {
+        // Default Studio and field builds coexist with the lab's existing V2.
+        debug { applicationIdSuffix = ".v3test" }
         create("field") {
             initWith(getByName("release"))
+            applicationIdSuffix = ".v3field"
             isDebuggable = false
             signingConfig = signingConfigs.getByName("debug")
             matchingFallbacks += listOf("release")
         }
+        // Explicit opt-in. Only a build signed with the V2 signing key can update that app.
+        if (providers.gradleProperty("includeV2Update").orNull == "true") {
+            create("v2Update") {
+                initWith(getByName("debug"))
+                applicationIdSuffix = ""
+                matchingFallbacks += listOf("debug")
+            }
+        }
     }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
     buildFeatures { compose = true }
 }
-
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2025.10.01"))
     implementation("androidx.activity:activity-compose:1.11.0")

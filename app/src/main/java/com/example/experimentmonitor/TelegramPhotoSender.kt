@@ -41,7 +41,7 @@ object TelegramPhotoSender {
         val photo = selectedPhoto ?: photoDir.listFiles()
             ?.filter { it.isFile && it.extension.equals("jpg", true) }
             ?.maxByOrNull { it.lastModified() }
-            ?: error("전송할 사진이 없습니다.")
+        ?: error("전송할 사진이 없습니다.")
 
         require(photo.isFile) { "사진 파일이 없습니다." }
         require(photo.length() <= 10L * 1024 * 1024) {
@@ -101,7 +101,7 @@ object TelegramPhotoSender {
                 writeText("--$boundary\r\n")
                 writeText(
                     "Content-Disposition: form-data; " +
-                        "name=\"chat_id\"\r\n\r\n"
+                            "name=\"chat_id\"\r\n\r\n"
                 )
                 writeText(chatId)
                 writeText("\r\n")
@@ -110,11 +110,11 @@ object TelegramPhotoSender {
                 writeText("--$boundary\r\n")
                 writeText(
                     "Content-Disposition: form-data; " +
-                        "name=\"caption\"\r\n\r\n"
+                            "name=\"caption\"\r\n\r\n"
                 )
                 writeText(
                     "ExperimentMonitor\n" +
-                        "촬영 파일: ${photo.name}"
+                            "촬영 파일: ${photo.name}"
                 )
                 writeText("\r\n")
 
@@ -122,8 +122,8 @@ object TelegramPhotoSender {
                 writeText("--$boundary\r\n")
                 writeText(
                     "Content-Disposition: form-data; " +
-                        "name=\"photo\"; " +
-                        "filename=\"${photo.name}\"\r\n"
+                            "name=\"photo\"; " +
+                            "filename=\"${photo.name}\"\r\n"
                 )
                 writeText("Content-Type: image/jpeg\r\n\r\n")
                 photo.inputStream().use { input ->

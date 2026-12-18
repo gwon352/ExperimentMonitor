@@ -15,9 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.TextButton
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -58,21 +56,13 @@ import android.content.Intent
 // 자동 촬영 간격 기본값 (분)
 private const val DEFAULT_CAPTURE_INTERVAL_MINUTES = 30
 
-private enum class CaptureReason {
-    MANUAL,
-    AUTO,
-    LIVE,
-    SETUP,
-    COMPARE
-}
-
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(primary = Mint, onPrimary = Ink, background = Ink)) {
+            MaterialTheme {
 
                 var hasPermission by remember {
                     mutableStateOf(
@@ -103,12 +93,12 @@ class MainActivity : ComponentActivity() {
                 } else {
                     Column(
                         modifier = Modifier
-                            .fillMaxSize().background(Ink)
+                            .fillMaxSize()
                             .padding(24.dp),
                         verticalArrangement = Arrangement.Center,
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Text("카메라 권한이 필요합니다.", color = Color.White)
+                        Text("카메라 권한이 필요합니다.")
 
                         Spacer(Modifier.height(16.dp))
 
@@ -198,21 +188,26 @@ fun CameraScreen(activity: ComponentActivity) {
         LifecycleCameraController(activity).apply {
             cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
             setEnabledUseCases(CameraController.IMAGE_CAPTURE)
-            isPinchToZoomEnabled = false
         }
     }
 
+    // Save one region independently from Telegram and the V2 interval.
     var ledBox by remember {
-        mutableStateOf(LedBox.parse(capturePreferences.getString("led_box_v1", null)))
+        mutableStateOf(LedBox.parse(capturePreferences.getString("led_box_v2", null)))
     }
     var snapshot by remember { mutableStateOf<Snapshot?>(null) }
     var comparison by remember { mutableStateOf<LedResult?>(null) }
-    var recent by remember { mutableStateOf("") }
     var captureJob by remember { mutableStateOf<Job?>(null) }
+    var ledNote by remember { mutableStateOf("") }
     val ledCamera = remember(cameraController) {
         LedCamera(activity.applicationContext, cameraController) {
             activity.window.decorView.display?.rotation ?: 0
         }
+    }
+    // Keep the original V2 pinch gesture in normal mode. With ROI the same 1x framing
+    // must survive a camera restart. No zoom gestures while selecting the area.
+    SideEffect {
+        cameraController.isPinchToZoomEnabled = ledBox == null && snapshot == null && !isSaving
     }
 
     // 카메라 생명주기 연결
@@ -279,17 +274,17 @@ fun CameraScreen(activity: ComponentActivity) {
         }
     }
 
-    fun send(photo: File, displayTime: String, reason: CaptureReason) {
+    // V2 transmission, retry and failure-notice helpers receive only the selected full JPEG.
+    fun send(photo: File, displayTime: String, reason: CaptureReason, wasRunning: Boolean) {
         val telegram = activity.getSharedPreferences("telegram_settings", Context.MODE_PRIVATE)
         if (telegram.getString("chat_id", null).isNullOrBlank()) {
             status = "기기에만 저장됨 · 텔레그램 설정을 완료하세요"
             return
         }
-        val wasRunning = autoRunning
         sendScope.launch {
             try {
                 TelegramPhotoSender.sendLatestPhoto(activity, photo, onStatus = { status = it })
-                status = "텔레그램 전송 완료 · $displayTime"
+                status = "텔레그램 전송 성공: ${photo.name}"
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -297,30 +292,31 @@ fun CameraScreen(activity: ComponentActivity) {
                     pendingNoticeCount = FailureNoticeManager.recordFailure(
                         activity.applicationContext, photo, displayTime, reason.name, wasRunning
                     )
-                    status = "전송 실패 · 사진과 오류 알림 보관"
+                    status = "사진 전송 최종 실패 · 오류 알림 보관"
                 } catch (_: Exception) {
-                    status = "전송 실패 · 오류 기록 저장 실패"
+                    status = "사진 전송 실패 · 오류 기록 저장 실패"
                 }
             }
         }
     }
 
-    // One camera job at a time. Only AUTO advances the regular timer.
+    // This lock covers the entire exposure sequence. Telegram sends do not block the camera.
     val capturePhoto: (CaptureReason) -> Unit = { reason ->
         if (!isSaving && receiverEnabled) {
             isSaving = true
             val savedBox = ledBox
+            val wasRunning = autoRunning
             status = when (reason) {
                 CaptureReason.SETUP -> "표시창 설정용 사진 촬영 중"
                 CaptureReason.COMPARE -> "노출별 사진 비교 중"
-                else -> if (savedBox != null) "표시창 확인 중" else "촬영 중"
+                else -> if (savedBox != null) "LED 표시창 확인 중" else "사진 촬영 중..."
             }
             captureJob = sendScope.launch {
                 try {
                     when (reason) {
                         CaptureReason.SETUP -> {
                             snapshot = ledCamera.setup()
-                            status = "표시창 설정용 사진 준비 완료"
+                            status = "표시창을 지정하세요"
                         }
                         CaptureReason.COMPARE -> {
                             val result = ledCamera.capture(requireNotNull(savedBox), null, true)
@@ -335,19 +331,18 @@ fun CameraScreen(activity: ComponentActivity) {
                             val result = ledCamera.capture(savedBox, photo)
                             currentCoroutineContext().ensureActive()
                             lastCapture = display
-                            recent = result.summary
-                            status = "텔레그램 전송 중"
-                            send(photo, display, reason)
+                            ledNote = if (savedBox == null) "" else result.summary
+                            status = "저장 완료, 텔레그램 전송 중..."
+                            send(photo, display, reason, wasRunning)
                         }
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    status = "촬영 실패 · ${e.message ?: "카메라를 확인하세요"}"
+                    status = "촬영 실패: ${e.message ?: "카메라를 확인하세요"}"
                 } finally {
-                    if (autoRunning && reason == CaptureReason.AUTO) {
-                        nextCaptureAt = SystemClock.elapsedRealtime() + captureIntervalMs
-                    }
+                    nextCaptureAt = reason.deadlineAfter(nextCaptureAt, autoRunning,
+                        SystemClock.elapsedRealtime(), captureIntervalMs)
                     isSaving = false
                 }
             }
@@ -357,8 +352,8 @@ fun CameraScreen(activity: ComponentActivity) {
     // 원격 촬영 요청 대기열
     val latestCapture by rememberUpdatedState(capturePhoto)
 
-    LaunchedEffect(queuedLive, isSaving, receiverEnabled, snapshot, comparison) {
-        if (!isSaving && receiverEnabled && queuedLive > 0 && snapshot == null && comparison == null) {
+    LaunchedEffect(queuedLive, isSaving, receiverEnabled) {
+        if (receiverEnabled && !isSaving && queuedLive > 0) {
             queuedLive--
             latestCapture(CaptureReason.LIVE)
         }
@@ -442,102 +437,193 @@ fun CameraScreen(activity: ComponentActivity) {
     }
 
 
-    snapshot?.let { snap ->
-        SelectDisplay(snap, ledBox, dismiss = { snapshot = null; status = "설정 취소" }) { newBox ->
-            if (newBox != null && newBox.displayRotation != activity.window.decorView.display?.rotation) {
-                status = "방향이 바뀌었습니다. 다시 지정하세요."
-            } else {
-                ledBox = newBox
-                capturePreferences.edit().putString("led_box_v1", newBox?.serialize()).apply()
-                status = if (newBox == null) "표시창 해제 · 기본 촬영" else "저장 완료 · 비교 촬영으로 확인하세요"
-                recent = ""
+    MaterialTheme(colorScheme = darkColorScheme(primary = Mint, onPrimary = Ink, background = Ink)) {
+        snapshot?.let { snap ->
+            SelectDisplay(snap, ledBox, dismiss = { snapshot = null; status = "설정 취소" }) { box ->
+                if (box != null && box.displayRotation != activity.window.decorView.display?.rotation) {
+                    status = "방향이 바뀌었습니다. 다시 지정하세요."
+                } else {
+                    ledBox = box
+                    capturePreferences.edit().putString("led_box_v2", box?.serialize()).apply()
+                    ledNote = ""
+                    status = if (box == null) "표시창 해제 · 기본 촬영" else "표시창 저장 완료 · 비교 촬영으로 확인하세요"
+                }
+                snapshot = null
             }
-            snapshot = null
         }
+        comparison?.let { CompareDisplay(it) { comparison = null } }
     }
-    comparison?.let { CompareDisplay(it) { comparison = null } }
 
     val preview: @Composable (Modifier) -> Unit = { modifier ->
-        Box(modifier.background(Color.Black)) {
-            AndroidView(factory = { context ->
-                PreviewView(context).apply {
-                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                    scaleType = PreviewView.ScaleType.FIT_CENTER
-                    controller = cameraController
-                }
-            }, modifier = Modifier.fillMaxSize())
-            Text(if (ledBox == null) "기본 촬영" else "LED 자동 보정",
-                color = if (ledBox == null) Color.White else Mint,
-                style = MaterialTheme.typography.labelMedium,
-                modifier = Modifier.padding(10.dp).background(Ink.copy(alpha = .88f), RoundedCornerShape(8.dp))
-                    .padding(horizontal = 10.dp, vertical = 6.dp))
-        }
-    }
-    val controls: @Composable (Modifier) -> Unit = { modifier ->
-        Column(modifier.verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(if (autoRunning) {
-                    if (isSaving) "촬영 중" else String.format(Locale.US, "다음 촬영  %02d:%02d",
-                        remainingSeconds / 60, remainingSeconds % 60)
-                } else "촬영 대기", color = if (autoRunning) Mint else Color.White,
-                    style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                TextButton(enabled = !isSaving && !autoRunning, onClick = {
-                    activity.startActivity(Intent(activity, TelegramSettingsActivity::class.java))
-                }) { Text("텔레그램 설정") }
+                Text("Experiment Monitor", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.width(10.dp))
+                Text(if (ledBox == null) "기본" else "LED 자동", color = if (ledBox == null) Color.LightGray else Mint,
+                    style = MaterialTheme.typography.labelMedium)
             }
-            Text(status, color = Color.White, style = MaterialTheme.typography.bodySmall, maxLines = 2)
-            if (pendingNoticeCount > 0) Text("미발송 오류 알림 $pendingNoticeCount 건",
-                color = Color(0xFFFFB077), style = MaterialTheme.typography.bodySmall)
-            Text(if (recent.isEmpty()) "마지막 촬영 · $lastCapture" else "$lastCapture  ·  $recent",
-                color = Muted, style = MaterialTheme.typography.bodySmall)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(modifier = Modifier.weight(1f), enabled = !isSaving && !autoRunning,
-                    contentPadding = PaddingValues(6.dp),
-                    onClick = { capturePhoto(CaptureReason.SETUP) }) {
-                    Text(if (ledBox == null) "표시창 지정" else "표시창 변경")
-                }
-                OutlinedButton(modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(6.dp),
-                    enabled = ledBox != null && !isSaving && !autoRunning,
-                    onClick = { capturePhoto(CaptureReason.COMPARE) }) { Text("비교 촬영") }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("간격 ${captureIntervalMinutes}분", color = Muted, style = MaterialTheme.typography.bodyMedium)
-                Slider(value = captureIntervalMinutes.toFloat(), onValueChange = { value ->
-                    val minutes = value.roundToInt().coerceIn(1, 60)
-                    if (!autoRunning && captureIntervalMinutes != minutes) {
-                        captureIntervalMinutes = minutes
-                        capturePreferences.edit().putInt("capture_interval_minutes", minutes).apply()
+            Spacer(Modifier.height(6.dp))
+            AndroidView(
+                factory = { context ->
+                    PreviewView(context).apply {
+                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                        scaleType = PreviewView.ScaleType.FIT_CENTER
+                        controller = cameraController
                     }
-                }, valueRange = 1f..60f, steps = 58, enabled = !autoRunning, modifier = Modifier.weight(1f))
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(modifier = Modifier.weight(1f), enabled = !isSaving && !autoRunning,
-                    contentPadding = PaddingValues(6.dp),
-                    onClick = { capturePhoto(CaptureReason.MANUAL) }) { Text("촬영 후 전송") }
-                Button(modifier = Modifier.weight(1f), enabled = autoRunning || !isSaving,
-                    contentPadding = PaddingValues(6.dp), onClick = {
-                        nextCaptureAt = 0L
-                        remainingSeconds = 0
-                        autoRunning = !autoRunning
-                        status = if (autoRunning) "자동 촬영 시작" else "자동 촬영 중지"
-                    }) { Text(if (autoRunning) "자동 중지" else "자동 시작") }
-            }
-            Text("자동 촬영 중에는 이 화면을 유지하세요.", color = Muted, style = MaterialTheme.typography.bodySmall)
+                }, modifier = Modifier.fillMaxWidth().weight(1f)
+            )
         }
     }
-    BoxWithConstraints(Modifier.fillMaxSize().background(Ink).safeDrawingPadding()) {
+
+    val controls: @Composable (Modifier) -> Unit = { modifier ->
+        Column(modifier.verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = status,
+                color = Color.White,
+                maxLines = 2,
+                style = MaterialTheme.typography.bodySmall
+            )
+
+            if (ledNote.isNotEmpty()) {
+                Text(ledNote, color = Mint, style = MaterialTheme.typography.bodySmall)
+            }
+
+            if (pendingNoticeCount > 0) {
+                Text(
+                    text = "미발송 오류 알림: ${pendingNoticeCount}건",
+                    color = Color.Yellow,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+
+            Spacer(Modifier.height(4.dp))
+
+            Text(
+                text = "마지막 촬영: $lastCapture",
+                color = Color.LightGray,
+                style = MaterialTheme.typography.bodySmall
+            )
+
+            Spacer(Modifier.height(4.dp))
+
+            Text(
+                text = if (autoRunning) {
+                    if (isSaving) {
+                        "자동 촬영 중..."
+                    } else {
+                        "다음 촬영까지: " +
+                                "${remainingSeconds / 60}분 " +
+                                "${remainingSeconds % 60}초"
+                    }
+                } else {
+                    "자동 촬영 중지 상태"
+                },
+                color = if (autoRunning) Color.Green else Color.LightGray,
+                style = MaterialTheme.typography.bodySmall
+            )
+
+            Spacer(Modifier.height(6.dp))
+
+            Text(
+                text = "자동 촬영 간격: ${captureIntervalMinutes}분",
+                color = Color.White,
+                style = MaterialTheme.typography.bodySmall
+            )
+
+            Slider(
+                value = captureIntervalMinutes.toFloat(),
+                onValueChange = { value ->
+                    if (!autoRunning) {
+                        val minutes = value.roundToInt().coerceIn(1, 60)
+                        if (minutes != captureIntervalMinutes) {
+                            captureIntervalMinutes = minutes
+                            capturePreferences.edit()
+                                .putInt("capture_interval_minutes", minutes)
+                                .apply()
+                        }
+                    }
+                },
+                valueRange = 1f..60f,
+                steps = 58,
+                enabled = !autoRunning,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(Modifier.height(4.dp))
+
+            // 수동 촬영 및 자동 촬영 버튼
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { capturePhoto(CaptureReason.MANUAL) },
+                    enabled = !isSaving && !autoRunning,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("수동 촬영")
+                }
+
+                Button(
+                    enabled = autoRunning || !isSaving,
+                    onClick = {
+                        if (autoRunning) {
+                            autoRunning = false
+                            nextCaptureAt = 0L
+                            remainingSeconds = 0
+                            status = "자동 촬영 중지"
+                        } else {
+                            nextCaptureAt = 0L
+                            remainingSeconds = 0
+                            autoRunning = true
+                            status = "자동 촬영 시작"
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(if (autoRunning) "자동 중지" else "자동 시작")
+                }
+            }
+
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    enabled = !isSaving && !autoRunning,
+                    onClick = { capturePhoto(CaptureReason.SETUP) },
+                    modifier = Modifier.weight(1f), contentPadding = PaddingValues(3.dp)
+                ) { Text(if (ledBox == null) "표시창 지정" else "표시창 변경", color = Mint) }
+                OutlinedButton(
+                    enabled = ledBox != null && !isSaving && !autoRunning,
+                    onClick = { capturePhoto(CaptureReason.COMPARE) },
+                    modifier = Modifier.weight(1f), contentPadding = PaddingValues(3.dp)
+                ) { Text("비교 촬영", color = if (ledBox == null || isSaving || autoRunning) Color.Gray else Mint) }
+            }
+            OutlinedButton(
+                enabled = !isSaving && !autoRunning,
+                onClick = {
+                    activity.startActivity(Intent(activity, TelegramSettingsActivity::class.java))
+                },
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
+            ) { Text("텔레그램 설정", color = Color.LightGray, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
+
+    BoxWithConstraints(
+        Modifier.fillMaxSize().background(Color(0xFF111111)).safeDrawingPadding()
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        val panelWidth = minOf(maxWidth * .52f, 380.dp)
+        val panelHeight = maxHeight * .60f
         if (maxWidth > maxHeight) {
-            Row(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 preview(Modifier.weight(1f).fillMaxHeight())
-                controls(Modifier.width(minOf(370.dp, this@BoxWithConstraints.maxWidth * .52f)).fillMaxHeight())
+                controls(Modifier.width(panelWidth).fillMaxHeight())
             }
         } else {
             Column(Modifier.fillMaxSize()) {
                 preview(Modifier.weight(1f).fillMaxWidth())
-                controls(Modifier.fillMaxWidth().heightIn(max = this@BoxWithConstraints.maxHeight * .62f))
+                controls(Modifier.fillMaxWidth().heightIn(max = panelHeight))
             }
         }
     }

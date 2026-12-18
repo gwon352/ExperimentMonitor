@@ -53,6 +53,15 @@ internal data class LedMetrics(
 }
 
 internal object LedPolicy {
+    /** Decode the same power-of-two preview for both region selection and scoring. */
+    fun decodeSampleSize(width: Int, height: Int): Int {
+        require(width > 0 && height > 0)
+        val longest = max(width, height).toLong()
+        var sample = 1
+        while (longest > 2048L * sample) sample *= 2
+        return sample
+    }
+
     // CameraX indices are device specific. Request -1 and -2 EV relative to the original.
     fun steps(base: Int, minimum: Int, evPerIndex: Double): List<Int> {
         if (minimum >= base || !evPerIndex.isFinite() || evPerIndex <= 0) return emptyList()
