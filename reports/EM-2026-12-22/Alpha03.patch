@@ -1,0 +1,241 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index f74c1c8..18fd5cb 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -11,11 +11,26 @@ android {
+         applicationId = "com.example.experimentmonitor"
+         minSdk = 26
+         targetSdk = 37
+-        versionCode = 30102
+-        versionName = "3.1.0-alpha02"
++        versionCode = 30103
++        versionName = "3.1.0-alpha03"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+ 
++    // Keep the field signing identity outside source control. Other machines
++    // can build an unsigned field APK without falling back to the debug key.
++    val fieldKeyDir = file(System.getProperty("user.home")).resolve(".android/experimentmonitor-field")
++    val fieldStore = fieldKeyDir.resolve("field.p12")
++    val fieldPass = fieldKeyDir.resolve("field.pass")
++    val fieldSigner = if (fieldStore.isFile && fieldPass.isFile) {
++        signingConfigs.create("field") {
++            storeFile = fieldStore
++            storeType = "PKCS12"
++            storePassword = fieldPass.readText().trim()
++            keyAlias = "em-field"
++            keyPassword = storePassword
++        }
++    } else null
++
+     buildTypes {
+         // Default Studio and field builds coexist with the lab's existing V2.
+         debug { applicationIdSuffix = ".v31test" }
+@@ -23,7 +38,7 @@ android {
+             initWith(getByName("release"))
+             applicationIdSuffix = ".v31field"
+             isDebuggable = false
+-            signingConfig = signingConfigs.getByName("debug")
++            signingConfig = fieldSigner
+             matchingFallbacks += listOf("release")
+         }
+         // Explicit opt-in. Only a build signed with the V2 signing key can update that app.
+diff --git a/app/src/main/java/com/example/experimentmonitor/ExposurePlan.kt b/app/src/main/java/com/example/experimentmonitor/ExposurePlan.kt
+index 9d0f9de..5b83f2f 100644
+--- a/app/src/main/java/com/example/experimentmonitor/ExposurePlan.kt
++++ b/app/src/main/java/com/example/experimentmonitor/ExposurePlan.kt
+@@ -18,8 +18,10 @@ internal data class Reading(
+     fun matches(wanted: Shutter): Boolean? {
+         if (autoExposure == true) return false
+         if (ns == null || iso == null) return null
+-        return abs(ns / wanted.ns.toDouble() - 1) <= .12 &&
+-            abs(iso / wanted.iso.toDouble() - 1) <= .15
++        if (ns <= 0 || iso <= 0 || wanted.ns <= 0 || wanted.iso <= 0) return false
++        // Compare the absolute deviation first to include both tolerance endpoints.
++        return abs(ns - wanted.ns) / wanted.ns.toDouble() <= .12 &&
++            abs(iso - wanted.iso) / wanted.iso.toDouble() <= .15
+     }
+     val text get() = if (iso == null && ns == null) "측정값 없음" else
+         "$source  ISO ${iso ?: "—"} · ${ns?.let { timeLabel(it) } ?: "시간 미기록"}"
+diff --git a/app/src/main/java/com/example/experimentmonitor/LedCamera.kt b/app/src/main/java/com/example/experimentmonitor/LedCamera.kt
+index cb79935..85f904f 100644
+--- a/app/src/main/java/com/example/experimentmonitor/LedCamera.kt
++++ b/app/src/main/java/com/example/experimentmonitor/LedCamera.kt
+@@ -267,6 +267,7 @@ internal class LedCamera(
+             val best=result.samples.getOrNull(result.selected)
+             val diag=listOf(metering,result.diagnostic).filter { it.isNotBlank() }.joinToString(" · ")
+             val trace=buildString {
++                appendLine(context.getString(R.string.version_label))
+                 appendLine(result.summary)
+                 appendLine(diag)
+                 result.samples.forEachIndexed { i,s ->
+diff --git a/app/src/main/java/com/example/experimentmonitor/MainActivity.kt b/app/src/main/java/com/example/experimentmonitor/MainActivity.kt
+index ba84dc1..8a4aead 100644
+--- a/app/src/main/java/com/example/experimentmonitor/MainActivity.kt
++++ b/app/src/main/java/com/example/experimentmonitor/MainActivity.kt
+@@ -31,12 +31,14 @@ import androidx.compose.runtime.*
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.viewinterop.AndroidView
+ 
+ import androidx.core.content.ContextCompat
+ import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.LifecycleEventObserver
++import androidx.lifecycle.repeatOnLifecycle
+ 
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.delay
+@@ -373,10 +375,14 @@ fun CameraScreen(activity: ComponentActivity) {
+     }
+ 
+     // 텔레그램 원격 명령 수신
+-    LaunchedEffect(receiverEnabled) {
+-        if (receiverEnabled) {
++    var receiverWarning by remember { mutableStateOf<String?>(null) }
++    // 빠르게 화면을 나갔다가 돌아와도 매번 저장된 토큰을 다시 확인한다.
++    LaunchedEffect(activity) {
++        activity.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
++            receiverWarning = null
+             try {
+                 telegramReceiver.listen(
++                    onUnavailable = { receiverWarning = it },
+                     onLive = {
+                         queuedLive++
+                         status = "원격 촬영 요청 수신"
+@@ -485,7 +491,7 @@ fun CameraScreen(activity: ComponentActivity) {
+     val preview: @Composable (Modifier) -> Unit = { modifier ->
+         Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+             Row(verticalAlignment = Alignment.CenterVertically) {
+-                Text("EM 3.1 α2", color = Color.White, style = MaterialTheme.typography.titleMedium)
++                Text("EM ${stringResource(R.string.version_label)}", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                 Spacer(Modifier.width(10.dp))
+                 Text(if (ledBox == null) "기본" else if (settings.useManual) "LED 자동 · ISO ${settings.iso}" else "LED · EV", color = if (ledBox == null) Color.LightGray else Mint,
+                     style = MaterialTheme.typography.labelMedium)
+@@ -518,6 +524,10 @@ fun CameraScreen(activity: ComponentActivity) {
+                 Text(ledNote, color = Mint, style = MaterialTheme.typography.bodySmall)
+             }
+ 
++            receiverWarning?.let {
++                Text(it, color = Color.Yellow, style = MaterialTheme.typography.bodySmall)
++            }
++
+             if (pendingNoticeCount > 0) {
+                 Text(
+                     text = "미발송 오류 알림: ${pendingNoticeCount}건",
+diff --git a/app/src/main/java/com/example/experimentmonitor/TelegramCommandReceiver.kt b/app/src/main/java/com/example/experimentmonitor/TelegramCommandReceiver.kt
+index e90ad7e..569f887 100644
+--- a/app/src/main/java/com/example/experimentmonitor/TelegramCommandReceiver.kt
++++ b/app/src/main/java/com/example/experimentmonitor/TelegramCommandReceiver.kt
+@@ -28,9 +28,17 @@ class TelegramCommandReceiver(private val context: Context) {
+ 
+     suspend fun listen(
+         onLive: () -> Unit,
+-        onStop: () -> Unit
++        onStop: () -> Unit,
++        onUnavailable: (String) -> Unit = {}
+     ) {
+-        val token = TelegramTokenStore(context).readToken() ?: return
++        val token = try {
++            TelegramTokenStore(context).readToken()
++        } catch (e: CancellationException) {
++            throw e
++        } catch (_: Exception) {
++            onUnavailable("원격 명령 중지 · 텔레그램 설정에서 토큰을 다시 저장하세요")
++            return
++        } ?: return
+         val allowedChatId = prefs.getString("chat_id", null) ?: return
+         val startedAtSeconds = System.currentTimeMillis() / 1000L
+         var offset = prefs.getLong("live_update_offset", 0L)
+@@ -53,8 +61,19 @@ class TelegramCommandReceiver(private val context: Context) {
+ 
+                 // 처리 전에 로컬 offset을 저장하여 재수신 시 중복 촬영을 줄인다.
+                 val nextOffset = id + 1L
+-                check(prefs.edit().putLong("live_update_offset", nextOffset).commit()) {
+-                    "업데이트 식별자 저장 실패"
++                val saved = withContext(Dispatchers.IO) {
++                    try {
++                        prefs.edit().putLong("live_update_offset", nextOffset).commit()
++                    } catch (e: CancellationException) {
++                        throw e
++                    } catch (_: Exception) {
++                        false
++                    }
++                }
++                // 저장하지 못한 명령은 실행하지 않는다. 다음 화면 복귀 때 수신을 다시 시작한다.
++                if (!saved) {
++                    onUnavailable("원격 명령 중지 · 저장 공간을 확인하고 메인 화면을 다시 여세요")
++                    return
+                 }
+                 offset = nextOffset
+ 
+diff --git a/app/src/main/java/com/example/experimentmonitor/TelegramSettingsActivity.kt b/app/src/main/java/com/example/experimentmonitor/TelegramSettingsActivity.kt
+index 1a57396..0baef08 100644
+--- a/app/src/main/java/com/example/experimentmonitor/TelegramSettingsActivity.kt
++++ b/app/src/main/java/com/example/experimentmonitor/TelegramSettingsActivity.kt
+@@ -571,6 +571,7 @@ internal class TelegramTokenStore(
+             Base64.NO_WRAP
+         )
+ 
++        require(combined.isNotEmpty()) { "저장된 토큰이 비어 있습니다." }
+         val ivSize = combined[0].toInt() and 0xFF
+ 
+         require(ivSize in 12..16)
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index c4d5a3e..ad413bb 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1,3 +1,4 @@
+ <resources>
+     <string name="app_name">E_Monitor</string>
+-</resources>
+\ No newline at end of file
++    <string name="version_label">버전 3알파03</string>
++</resources>
+diff --git a/app/src/test/java/com/example/experimentmonitor/SensorPlanTest.kt b/app/src/test/java/com/example/experimentmonitor/SensorPlanTest.kt
+index e1dcaf1..ba1d33e 100644
+--- a/app/src/test/java/com/example/experimentmonitor/SensorPlanTest.kt
++++ b/app/src/test/java/com/example/experimentmonitor/SensorPlanTest.kt
+@@ -43,6 +43,29 @@ class SensorPlanTest {
+         assertEquals(false,Reading(640,2_000_000L).matches(req))
+         assertEquals(false,Reading(100,16_666_666L).matches(req))
+     }
++    @Test fun exactToleranceEndpointsMatchOnBothSides() {
++        val request = Shutter(100, 1_000_000L)
++        for (iso in listOf(85, 115)) {
++            for (ns in listOf(880_000L, 1_120_000L)) {
++                assertEquals(true, Reading(iso, ns).matches(request))
++            }
++        }
++    }
++    @Test fun valuesJustOutsideEitherToleranceDoNotMatch() {
++        val request = Shutter(100, 1_000_000L)
++        for (iso in listOf(84, 116)) {
++            assertEquals(false, Reading(iso, request.ns).matches(request))
++        }
++        for (ns in listOf(879_999L, 1_120_001L)) {
++            assertEquals(false, Reading(request.iso, ns).matches(request))
++        }
++    }
++    @Test fun invalidSensorValuesCannotMatchEvenIfEqual() {
++        for (request in listOf(Shutter(0, 1_000_000), Shutter(-1, 1_000_000),
++            Shutter(100, 0), Shutter(100, -1))) {
++            assertEquals(false, Reading(request.iso, request.ns).matches(request))
++        }
++    }
+     @Test fun meteringPointRotationIsTheInverseOfTheJpegRotation() {
+         val b=LedBox(.1f,.6f,.3f,.8f,.75f,0)
+         for((degrees,xy) in listOf(0 to (.2f to .7f),90 to (.7f to .8f),
+diff --git a/settings.gradle.kts b/settings.gradle.kts
+index 2b537fa..0f30f54 100644
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -12,5 +12,5 @@ dependencyResolutionManagement {
+         mavenCentral()
+     }
+ }
+-rootProject.name = "ExperimentMonitorV31_A02"
++rootProject.name = "ExperimentMonitorV31_A03"
+ include(":app")

@@ -571,6 +571,7 @@ internal class TelegramTokenStore(
             Base64.NO_WRAP
         )
 
+        require(combined.isNotEmpty()) { "저장된 토큰이 비어 있습니다." }
         val ivSize = combined[0].toInt() and 0xFF
 
         require(ivSize in 12..16)

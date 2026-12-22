@@ -31,12 +31,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -373,10 +375,14 @@ fun CameraScreen(activity: ComponentActivity) {
     }
 
     // 텔레그램 원격 명령 수신
-    LaunchedEffect(receiverEnabled) {
-        if (receiverEnabled) {
+    var receiverWarning by remember { mutableStateOf<String?>(null) }
+    // 빠르게 화면을 나갔다가 돌아와도 매번 저장된 토큰을 다시 확인한다.
+    LaunchedEffect(activity) {
+        activity.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            receiverWarning = null
             try {
                 telegramReceiver.listen(
+                    onUnavailable = { receiverWarning = it },
                     onLive = {
                         queuedLive++
                         status = "원격 촬영 요청 수신"
@@ -485,7 +491,7 @@ fun CameraScreen(activity: ComponentActivity) {
     val preview: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("EM 3.1 α2", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Text("EM ${stringResource(R.string.version_label)}", color = Color.White, style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.width(10.dp))
                 Text(if (ledBox == null) "기본" else if (settings.useManual) "LED 자동 · ISO ${settings.iso}" else "LED · EV", color = if (ledBox == null) Color.LightGray else Mint,
                     style = MaterialTheme.typography.labelMedium)
@@ -516,6 +522,10 @@ fun CameraScreen(activity: ComponentActivity) {
 
             if (ledNote.isNotEmpty()) {
                 Text(ledNote, color = Mint, style = MaterialTheme.typography.bodySmall)
+            }
+
+            receiverWarning?.let {
+                Text(it, color = Color.Yellow, style = MaterialTheme.typography.bodySmall)
             }
 
             if (pendingNoticeCount > 0) {

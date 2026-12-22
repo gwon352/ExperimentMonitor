@@ -43,6 +43,29 @@ class SensorPlanTest {
         assertEquals(false,Reading(640,2_000_000L).matches(req))
         assertEquals(false,Reading(100,16_666_666L).matches(req))
     }
+    @Test fun exactToleranceEndpointsMatchOnBothSides() {
+        val request = Shutter(100, 1_000_000L)
+        for (iso in listOf(85, 115)) {
+            for (ns in listOf(880_000L, 1_120_000L)) {
+                assertEquals(true, Reading(iso, ns).matches(request))
+            }
+        }
+    }
+    @Test fun valuesJustOutsideEitherToleranceDoNotMatch() {
+        val request = Shutter(100, 1_000_000L)
+        for (iso in listOf(84, 116)) {
+            assertEquals(false, Reading(iso, request.ns).matches(request))
+        }
+        for (ns in listOf(879_999L, 1_120_001L)) {
+            assertEquals(false, Reading(request.iso, ns).matches(request))
+        }
+    }
+    @Test fun invalidSensorValuesCannotMatchEvenIfEqual() {
+        for (request in listOf(Shutter(0, 1_000_000), Shutter(-1, 1_000_000),
+            Shutter(100, 0), Shutter(100, -1))) {
+            assertEquals(false, Reading(request.iso, request.ns).matches(request))
+        }
+    }
     @Test fun meteringPointRotationIsTheInverseOfTheJpegRotation() {
         val b=LedBox(.1f,.6f,.3f,.8f,.75f,0)
         for((degrees,xy) in listOf(0 to (.2f to .7f),90 to (.7f to .8f),

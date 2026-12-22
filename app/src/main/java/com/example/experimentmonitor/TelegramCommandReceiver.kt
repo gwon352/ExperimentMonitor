@@ -28,9 +28,17 @@ class TelegramCommandReceiver(private val context: Context) {
 
     suspend fun listen(
         onLive: () -> Unit,
-        onStop: () -> Unit
+        onStop: () -> Unit,
+        onUnavailable: (String) -> Unit = {}
     ) {
-        val token = TelegramTokenStore(context).readToken() ?: return
+        val token = try {
+            TelegramTokenStore(context).readToken()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            onUnavailable("원격 명령 중지 · 텔레그램 설정에서 토큰을 다시 저장하세요")
+            return
+        } ?: return
         val allowedChatId = prefs.getString("chat_id", null) ?: return
         val startedAtSeconds = System.currentTimeMillis() / 1000L
         var offset = prefs.getLong("live_update_offset", 0L)
@@ -53,8 +61,19 @@ class TelegramCommandReceiver(private val context: Context) {
 
                 // 처리 전에 로컬 offset을 저장하여 재수신 시 중복 촬영을 줄인다.
                 val nextOffset = id + 1L
-                check(prefs.edit().putLong("live_update_offset", nextOffset).commit()) {
-                    "업데이트 식별자 저장 실패"
+                val saved = withContext(Dispatchers.IO) {
+                    try {
+                        prefs.edit().putLong("live_update_offset", nextOffset).commit()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                // 저장하지 못한 명령은 실행하지 않는다. 다음 화면 복귀 때 수신을 다시 시작한다.
+                if (!saved) {
+                    onUnavailable("원격 명령 중지 · 저장 공간을 확인하고 메인 화면을 다시 여세요")
+                    return
                 }
                 offset = nextOffset
 

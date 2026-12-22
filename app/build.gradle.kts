@@ -11,10 +11,25 @@ android {
         applicationId = "com.example.experimentmonitor"
         minSdk = 26
         targetSdk = 37
-        versionCode = 30102
-        versionName = "3.1.0-alpha02"
+        versionCode = 30103
+        versionName = "3.1.0-alpha03"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+
+    // Keep the field signing identity outside source control. Other machines
+    // can build an unsigned field APK without falling back to the debug key.
+    val fieldKeyDir = file(System.getProperty("user.home")).resolve(".android/experimentmonitor-field")
+    val fieldStore = fieldKeyDir.resolve("field.p12")
+    val fieldPass = fieldKeyDir.resolve("field.pass")
+    val fieldSigner = if (fieldStore.isFile && fieldPass.isFile) {
+        signingConfigs.create("field") {
+            storeFile = fieldStore
+            storeType = "PKCS12"
+            storePassword = fieldPass.readText().trim()
+            keyAlias = "em-field"
+            keyPassword = storePassword
+        }
+    } else null
 
     buildTypes {
         // Default Studio and field builds coexist with the lab's existing V2.
@@ -23,7 +38,7 @@ android {
             initWith(getByName("release"))
             applicationIdSuffix = ".v31field"
             isDebuggable = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = fieldSigner
             matchingFallbacks += listOf("release")
         }
         // Explicit opt-in. Only a build signed with the V2 signing key can update that app.

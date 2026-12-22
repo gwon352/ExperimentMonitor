@@ -18,8 +18,10 @@ internal data class Reading(
     fun matches(wanted: Shutter): Boolean? {
         if (autoExposure == true) return false
         if (ns == null || iso == null) return null
-        return abs(ns / wanted.ns.toDouble() - 1) <= .12 &&
-            abs(iso / wanted.iso.toDouble() - 1) <= .15
+        if (ns <= 0 || iso <= 0 || wanted.ns <= 0 || wanted.iso <= 0) return false
+        // Compare the absolute deviation first to include both tolerance endpoints.
+        return abs(ns - wanted.ns) / wanted.ns.toDouble() <= .12 &&
+            abs(iso - wanted.iso) / wanted.iso.toDouble() <= .15
     }
     val text get() = if (iso == null && ns == null) "측정값 없음" else
         "$source  ISO ${iso ?: "—"} · ${ns?.let { timeLabel(it) } ?: "시간 미기록"}"

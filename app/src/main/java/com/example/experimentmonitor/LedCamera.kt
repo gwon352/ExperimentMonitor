@@ -267,6 +267,7 @@ internal class LedCamera(
             val best=result.samples.getOrNull(result.selected)
             val diag=listOf(metering,result.diagnostic).filter { it.isNotBlank() }.joinToString(" · ")
             val trace=buildString {
+                appendLine(context.getString(R.string.version_label))
                 appendLine(result.summary)
                 appendLine(diag)
                 result.samples.forEachIndexed { i,s ->

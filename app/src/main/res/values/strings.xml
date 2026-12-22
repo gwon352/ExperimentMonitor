@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">E_Monitor</string>
+    <string name="version_label">버전 3알파03</string>
 </resources>
